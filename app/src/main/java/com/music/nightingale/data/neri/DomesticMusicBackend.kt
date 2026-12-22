@@ -671,7 +671,7 @@ class DomesticMusicBackend(
             emptyList()
         }
 
-        val ((neteasePlaylists, kugouPlaylists, sodaPlaylists), biliFolders) = coroutineScope {
+        val playlistBundles = coroutineScope {
             val nDef = async {
                 if (!NeteaseCookieStore.isLoggedIn) return@async emptyList()
                 withTimeoutOrNull(7_000L) {
@@ -697,11 +697,13 @@ class DomesticMusicBackend(
                     BiliClient.getUserFavFolders()
                 }.orEmpty()
             }
-            kotlin.Pair(
+            Pair(
                 Triple(nDef.await(), kDef.await(), sDef.await()),
                 bDef.await(),
             )
         }
+        val (neteasePlaylists, kugouPlaylists, sodaPlaylists) = playlistBundles.first
+        val biliFolders = playlistBundles.second
 
         // Load liked songs from logged-in Netease "我喜欢的音乐" + local favorites
         val neteaseLikedSongs = neteasePlaylists.firstOrNull()?.let { likePl ->

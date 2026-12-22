@@ -828,6 +828,7 @@ object KugouConceptClient {
         }
         when (val outcome = v3Outcome) {
             is KugouResult.Success, is KugouResult.Failed, is KugouResult.Empty -> outcome
+            is KugouResult.NotLoggedIn -> KugouResult.NotLoggedIn
             null -> fetchFailure?.let { KugouResult.Failed(it) }
                 ?: KugouResult.Empty("未找到歌单或歌单为空")
         }
