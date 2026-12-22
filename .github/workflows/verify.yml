@@ -32,6 +32,23 @@ jobs:
       - name: Setup Gradle Cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Prefer reachable Maven mirrors
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/ci-mirrors.gradle" <<'EOF'
+          def addMirrors = { repos ->
+              repos.maven { name = 'HuaweiMaven'; url = uri('https://repo.huaweicloud.com/repository/maven/') }
+          }
+          beforeSettings { settings ->
+              addMirrors(settings.dependencyResolutionManagement.repositories)
+          }
+          allprojects {
+              buildscript {
+                  addMirrors(repositories)
+              }
+          }
+          EOF
+
       - name: Install Android SDK 36 & 37, Build Tools, CMake 3.22.1 & NDK 27
         run: |
           SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
