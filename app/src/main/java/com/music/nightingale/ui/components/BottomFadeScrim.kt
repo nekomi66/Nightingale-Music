@@ -1,0 +1,183 @@
+package com.music.nightingale.ui.components
+
+import androidx.compose.animation.core.EaseInCubic
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.dp
+
+/**
+ * The strip the tab bar alone needs, above the gesture inset. Generous on
+ * purpose: the ramp below spends most of its run at an alpha too low to see,
+ * and that long invisible lead-in is what hides where the layer begins.
+ */
+private val FADE_HEIGHT = 180.dp
+
+/**
+ * Taller once the mini player is stacked on top of the tab bar — by the 56dp
+ * the pill-shaped bar now stands, plus the 8dp gap above it and the run the
+ * ramp wants over both.
+ */
+private val FADE_HEIGHT_WITH_MINI_PLAYER = 254.dp
+
+/**
+ * How many colour stops the ramp is cut into.
+ *
+ * A two-stop gradient is interpolated linearly in the shader, which is both the
+ * wrong curve and — across a strip this tall in a near-flat colour — enough of
+ * a straight line through the low alphas to band visibly on an 8-bit display.
+ * Sampling the curve at intervals hands the shader short spans to interpolate
+ * across instead, and the banding goes with them.
+ */
+private const val STOPS = 16
+
+/**
+ * The floor the floating bars sit on: the page's own colour, faded in from
+ * nothing at the top to solid at the very bottom.
+ *
+ * Flat colour rather than glass, deliberately. A blur here has to sample the
+ * feed scrolling under it, and what it costs is paid on every frame of that
+ * scroll; a gradient costs one shader over a fixed rect. The bars themselves
+ * still carry glass, so the frosted look survives where it is actually read —
+ * on the pill and the mini player, against a floor that is only ever a wash of
+ * the colour already behind them.
+ *
+ * The ramp is the feathering. The top edge is fully transparent, which is what
+ * keeps the strip from reading as a rectangle stuck over the feed, and the side
+ * edges run to the screen edges, so they have no seam of their own to soften.
+ *
+ * Unlike the blur it replaced, this stays on under Reduce dynamic blur: it is
+ * not a blur, it costs nothing to leave in, and with the bars filled solid it
+ * is the only thing keeping content from running out from under them.
+ */
+@Composable
+fun BottomFadeScrim(
+    modifier: Modifier = Modifier,
+    withMiniPlayer: Boolean = false,
+    /**
+     * Compact mode for wide screens using the side navigation rail (no bottom tab bar):
+     * keeps the fade strictly under the centered MiniPlayer instead of obscuring 254dp of lists.
+     */
+    compactForSideRail: Boolean = false,
+    /**
+     * The colour to fade in — whatever the page is painting at the foot of the
+     * screen. The theme's background on a tab, and on a detail page the tint
+     * its wash has settled into down here rather than the wash itself.
+     */
+    pageColor: Color = MaterialTheme.colorScheme.background,
+) {
+    val inset = floatingBarInsets.asPaddingValues().calculateBottomPadding()
+    val targetHeight = when {
+        compactForSideRail && !withMiniPlayer -> 0.dp
+        compactForSideRail -> inset + 96.dp
+        withMiniPlayer -> inset + FADE_HEIGHT_WITH_MINI_PLAYER
+        else -> inset + FADE_HEIGHT
+    }
+    val height by animateDpAsState(
+        targetValue = targetHeight,
+        animationSpec = tween(220),
+        label = "bottomScrimHeight",
+    )
+    if (height <= 0.dp) return
+
+    val brush = remember(pageColor) {
+        Brush.verticalGradient(
+            colorStops = Array(STOPS) { i ->
+                val t = i / (STOPS - 1f)
+                t to pageColor.copy(alpha = EaseInCubic.transform(t))
+            },
+        )
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(height)
+            .background(brush),
+    )
+}
+
+/**
+ * Top edge scrim used when progressive top blur is disabled or reduced.
+ * Sized strictly to [topBarHeight] + 16.dp (instead of reusing the 180-228dp bottom scrim rotated 180°),
+ * so it never covers Settings titles, Search fields, or top list rows.
+ */
+@Composable
+fun TopFadeScrim(
+    modifier: Modifier = Modifier,
+    pageColor: Color = MaterialTheme.colorScheme.background,
+) {
+    val height = topBarHeight() + 16.dp
+    val brush = remember(pageColor) {
+        Brush.verticalGradient(
+            colorStops = Array(STOPS) { i ->
+                val t = i / (STOPS - 1f)
+                t to pageColor.copy(alpha = EaseInCubic.transform(1f - t))
+            },
+        )
+    }
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(height)
+            .background(brush),
+    )
+}
+
+/**
+ * How far above the floating bars the page stops taking touches. A tap that
+ * just misses the top of the mini player belongs to it, not to whatever row
+ * the feed happens to have scrolled under there.
+ */
+private val TAP_GUARD_MARGIN = 8.dp
+
+/**
+ * A dead strip across the foot of the screen, as tall as the floating bars
+ * plus [TAP_GUARD_MARGIN], so a thumb that misses a tab or the mini player
+ * lands on nothing rather than on a song or an album passing under the bars —
+ * which played it, or opened it, out of a tap meant for the bar.
+ *
+ * Drawn after the page and before the bars, so the bars still take their own
+ * touches and the page gets none here.
+ */
+@Composable
+fun FloatingBarsTapGuard(
+    barsHeight: () -> Int,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .layout { measurable, constraints ->
+                val bars = barsHeight()
+                val height = if (bars <= 0) 0 else (bars + TAP_GUARD_MARGIN.roundToPx())
+                val placeable = measurable.measure(
+                    Constraints.fixed(
+                        width = constraints.maxWidth,
+                        height = height.coerceAtMost(constraints.maxHeight),
+                    ),
+                )
+                layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+            }
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitPointerEvent().changes.forEach { it.consume() }
+                    }
+                }
+            },
+    )
+}

@@ -1,0 +1,839 @@
+package com.music.nightingale.data.neri
+
+import android.content.Context
+import com.music.nightingale.data.DomesticMusicDelegate
+import com.music.nightingale.data.LocalMediaRepository
+import com.music.nightingale.data.YtMusicRepository
+import com.music.nightingale.data.booming.BoomingSmartPlaylists
+import com.music.nightingale.data.innertube.InnertubeParser
+import com.music.nightingale.data.model.ArtistPage
+import com.music.nightingale.data.model.BrowseItem
+import com.music.nightingale.data.model.BrowseType
+import com.music.nightingale.data.model.HomeFeed
+import com.music.nightingale.data.model.HomeShelf
+import com.music.nightingale.data.model.KeyedMix
+import com.music.nightingale.data.model.LibraryPage
+import com.music.nightingale.data.model.MoodGenre
+import com.music.nightingale.data.model.MoodGenreSection
+import com.music.nightingale.data.model.SearchFilter
+import com.music.nightingale.data.model.SearchResult
+import com.music.nightingale.data.model.ShelfItem
+import com.music.nightingale.data.model.ShelfLayout
+import com.music.nightingale.data.model.Song
+import com.music.nightingale.data.model.WatchTarget
+import com.music.nightingale.data.sources.BiliSource.Companion.toSong
+import com.music.nightingale.data.sources.NeteaseSource.Companion.toSong
+import com.music.nightingale.data.sources.SourceKind
+import com.music.nightingale.data.sources.SourceRegistry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * Full mainland China music backend powering Nightingale Music:
+ * - Home feed, Quick Picks, Heartbeat Mode (心动推荐), Daily Recommendations
+ * - Domestic Radio Stations (私人漫游 / 心动电台 / 分类电台 / 单曲相似电台)
+ * - Explore Moods & Genres (华语、流行、民谣、摇滚、ACG、古风、电子、助眠、学习等)
+ * - Unified Search & Autocomplete Suggestions (网易云歌曲/歌单/歌手 + B站音频 + 本地曲库)
+ * - Artist & Playlist Detail browsing
+ */
+class DomesticMusicBackend(
+    private val appContext: Context,
+) : DomesticMusicDelegate {
+
+    private fun neteaseConfigId(): String =
+        SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.NETEASE && it.enabled }?.id
+            ?: SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.NETEASE }?.id
+            ?: "netease"
+
+    private fun biliConfigId(): String =
+        SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.BILIBILI && it.enabled }?.id
+            ?: SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.BILIBILI }?.id
+            ?: "bilibili"
+
+    private fun kugouConfigId(): String =
+        SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.KUGOU_CONCEPT && it.enabled }?.id
+            ?: SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.KUGOU_CONCEPT }?.id
+            ?: "kugou_concept"
+
+    override suspend fun home(): HomeFeed {
+        val shelves = MultiSourceFeedRepository.buildHomeShelves(appContext)
+        return HomeFeed(shelves = shelves, continuation = null)
+    }
+
+    override suspend fun homeRecentlyPlayed(): HomeShelf? {
+        val recent = BoomingSmartPlaylists.recentlyPlayed(18)
+        if (recent.isEmpty()) return null
+        return HomeShelf(
+            title = "最近播放",
+            subtitle = "本地聆听记录",
+            layout = ShelfLayout.LIST,
+            items = recent.map(::songToShelfItem),
+        )
+    }
+
+    override suspend fun homeSupplement(browseId: String): List<HomeShelf> = withContext(Dispatchers.IO) {
+        val cfgId = neteaseConfigId()
+        when (browseId) {
+            "FEmusic_new_releases" -> {
+                val tracks = withTimeoutOrNull(6_000L) {
+                    NeteaseClient.getPlaylistTracks(3779629L, 20).map { it.toSong(cfgId) }
+                }.orEmpty()
+                if (tracks.isEmpty()) emptyList()
+                else listOf(
+                    HomeShelf(
+                        title = "新歌首发",
+                        subtitle = "网易云新歌榜 · 每日上新",
+                        layout = ShelfLayout.CARDS,
+                        items = tracks.map(::songToShelfItem),
+                    ),
+                )
+            }
+            "FEmusic_explore" -> {
+                val playlists = withTimeoutOrNull(6_000L) {
+                    NeteaseClient.getTopPlaylistsByCategory("华语", limit = 12)
+                }.orEmpty()
+                if (playlists.isEmpty()) emptyList()
+                else listOf(
+                    HomeShelf(
+                        title = "精选歌单",
+                        subtitle = "国内热门歌单推荐",
+                        layout = ShelfLayout.CARDS,
+                        items = playlists.map(::playlistToShelfItem),
+                    ),
+                )
+            }
+            else -> emptyList()
+        }
+    }
+
+    override suspend fun quickPicks(excludeSongIds: Set<String>): List<Song> = withContext(Dispatchers.IO) {
+        val cfgId = neteaseConfigId()
+        val seed = BoomingSmartPlaylists.favorites(4).firstOrNull()
+            ?: BoomingSmartPlaylists.recentlyPlayed(4).firstOrNull()
+        val tracks = withTimeoutOrNull(7_000L) {
+            val seedId = seed?.let { NeteaseClient.resolveSongIdFor(it.videoId, it.title, it.artist) } ?: 0L
+            if (seedId > 0L) {
+                NeteaseClient.getHeartbeatSongs(seedSongId = seedId, limit = 24)
+            } else {
+                NeteaseClient.getDailyRecommendedSongs(limit = 24)
+            }
+        }.orEmpty()
+        tracks.map { it.toSong(cfgId).copy(radioName = "心动推荐") }
+            .filterNot { it.videoId in excludeSongIds }
+    }
+
+    override suspend fun moodAndGenres(): List<MoodGenreSection> = listOf(
+        MoodGenreSection(
+            title = "国内热门电台",
+            items = listOf(
+                MoodGenre("心动模式电台", "$PREFIX_RADIO:heartbeat", null, stripeColor = 0xFFFA2D48),
+                MoodGenre("私人漫游电台", "$PREFIX_RADIO:roam", null, stripeColor = 0xFFFF5E3A),
+                MoodGenre("飙升热歌电台", "$PREFIX_RADIO:soaring", null, stripeColor = 0xFFFF9500),
+                MoodGenre("B站音乐区热门", "$PREFIX_RADIO:bili", null, stripeColor = 0xFFFB7299),
+            ),
+        ),
+        MoodGenreSection(
+            title = "场景与心情",
+            items = listOf(
+                MoodGenre("深夜助眠", "$PREFIX_MOOD:安静", null, stripeColor = 0xFF3F51B5),
+                MoodGenre("学习专注", "$PREFIX_MOOD:学习", null, stripeColor = 0xFF009688),
+                MoodGenre("运动健身", "$PREFIX_MOOD:运动", null, stripeColor = 0xFFE53935),
+                MoodGenre("驾车兜风", "$PREFIX_MOOD:驾车", null, stripeColor = 0xFFFB8C00),
+                MoodGenre("治愈抒情", "$PREFIX_MOOD:治愈", null, stripeColor = 0xFF43A047),
+                MoodGenre("夜晚放松", "$PREFIX_MOOD:夜晚", null, stripeColor = 0xFF5E35B1),
+                MoodGenre("怀旧经典", "$PREFIX_MOOD:怀旧", null, stripeColor = 0xFF8D6E63),
+                MoodGenre("浪漫约会", "$PREFIX_MOOD:浪漫", null, stripeColor = 0xFFD81B60),
+            ),
+        ),
+        MoodGenreSection(
+            title = "曲风与语种",
+            items = listOf(
+                MoodGenre("华语", "$PREFIX_MOOD:华语", null, stripeColor = 0xFFE91E63),
+                MoodGenre("流行", "$PREFIX_MOOD:流行", null, stripeColor = 0xFFFF4081),
+                MoodGenre("民谣", "$PREFIX_MOOD:民谣", null, stripeColor = 0xFF689F38),
+                MoodGenre("摇滚", "$PREFIX_MOOD:摇滚", null, stripeColor = 0xFFC62828),
+                MoodGenre("电子", "$PREFIX_MOOD:电子", null, stripeColor = 0xFF00ACC1),
+                MoodGenre("说唱", "$PREFIX_MOOD:说唱", null, stripeColor = 0xFF7B1FA2),
+                MoodGenre("古风", "$PREFIX_MOOD:古风", null, stripeColor = 0xFF00838F),
+                MoodGenre("ACG / 二次元", "$PREFIX_MOOD:ACG", null, stripeColor = 0xFFEC407A),
+                MoodGenre("粤语", "$PREFIX_MOOD:粤语", null, stripeColor = 0xFFF57C00),
+                MoodGenre("日语", "$PREFIX_MOOD:日语", null, stripeColor = 0xFF5C6BC0),
+                MoodGenre("欧美", "$PREFIX_MOOD:欧美", null, stripeColor = 0xFF1976D2),
+                MoodGenre("轻音乐", "$PREFIX_MOOD:轻音乐", null, stripeColor = 0xFF26A69A),
+            ),
+        ),
+    )
+
+    override suspend fun moodGenreShelves(browseId: String, params: String?): List<HomeShelf> =
+        withContext(Dispatchers.IO) {
+            val cfgId = neteaseConfigId()
+            if (browseId.startsWith("$PREFIX_RADIO:")) {
+                val key = browseId.removePrefix("$PREFIX_RADIO:")
+                val songs = loadDomesticRadioSongs(key)
+                val title = radioTitleFor(key)
+                if (songs.isEmpty()) return@withContext emptyList()
+                return@withContext listOf(
+                    HomeShelf(
+                        title = title,
+                        subtitle = "即点即播 · 国内直连电台",
+                        layout = ShelfLayout.LIST,
+                        items = songs.map(::songToShelfItem),
+                    ),
+                )
+            }
+
+            val cat = browseId.removePrefix("$PREFIX_MOOD:").ifBlank { "华语" }
+            val playlists = withTimeoutOrNull(7_000L) {
+                NeteaseClient.getTopPlaylistsByCategory(cat, limit = 16)
+            }.orEmpty()
+
+            val firstPlaylistSongs = playlists.firstOrNull()?.let { pl ->
+                withTimeoutOrNull(6_000L) {
+                    NeteaseClient.getPlaylistTracks(pl.id, 20).map { it.toSong(cfgId) }
+                }.orEmpty()
+            }.orEmpty()
+
+            buildList {
+                if (playlists.isNotEmpty()) {
+                    add(
+                        HomeShelf(
+                            title = "$cat · 热门歌单",
+                            subtitle = "网易云精选歌单",
+                            layout = ShelfLayout.CARDS,
+                            items = playlists.map(::playlistToShelfItem),
+                        ),
+                    )
+                }
+                if (firstPlaylistSongs.isNotEmpty()) {
+                    add(
+                        HomeShelf(
+                            title = "$cat · 精选单曲",
+                            subtitle = "一键开启电台连播",
+                            layout = ShelfLayout.LIST,
+                            items = firstPlaylistSongs.map(::songToShelfItem),
+                        ),
+                    )
+                }
+            }
+        }
+
+    override suspend fun searchPage(query: String, filter: SearchFilter): YtMusicRepository.SearchPage =
+        withContext(Dispatchers.IO) {
+            val q = query.trim()
+            if (q.isBlank()) return@withContext YtMusicRepository.SearchPage(emptyList(), null)
+            val rows: List<SearchResult> = when (filter) {
+                SearchFilter.ARTISTS -> {
+                    val artists = withTimeoutOrNull(6_000L) { NeteaseClient.searchArtists(q, 15) }.orEmpty()
+                    artists.map { artist ->
+                        SearchResult.Browse(
+                            BrowseItem(
+                                browseId = "$PREFIX_ARTIST:${artist.id}",
+                                title = artist.name,
+                                subtitle = "网易云音乐 · 歌手",
+                                thumbnailUrl = artist.coverUrl,
+                                type = BrowseType.ARTIST,
+                            ),
+                        )
+                    }
+                }
+                SearchFilter.PLAYLISTS -> {
+                    val playlists = withTimeoutOrNull(6_000L) { NeteaseClient.searchPlaylists(q, 18) }.orEmpty()
+                    playlists.map { pl ->
+                        SearchResult.Browse(
+                            BrowseItem(
+                                browseId = "$PREFIX_PLAYLIST:${pl.id}",
+                                title = pl.name,
+                                subtitle = if (pl.creatorName.isNotBlank()) "歌单 · ${pl.creatorName}" else "网易云歌单",
+                                thumbnailUrl = pl.coverUrl,
+                                type = BrowseType.PLAYLIST,
+                            ),
+                        )
+                    }
+                }
+                SearchFilter.VIDEOS -> {
+                    // 国内模式没有 YouTube 的 MV 可查：「转换为视频」改去 B 站
+                    // 音乐区找同名的视频，回来当视频版本用。
+                    // 没有配 B 站音源时不要返回：那种 id 没有对应的音源能解析，
+                    // 点下去只会是一条播不出来的队列。
+                    val bili = SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.BILIBILI && it.enabled }
+                        ?: SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.BILIBILI }
+                    if (bili == null) emptyList()
+                    else
+                        withTimeoutOrNull(6_000L) { BiliClient.searchMusic(q, 18) }
+                            .orEmpty()
+                            .map { SearchResult.Track(it.toSong(bili.id).copy(isVideo = true)) }
+                }
+                else -> coroutineScope {
+                    val songsJob = async { MultiSourceFeedRepository.searchUnified(appContext, q) }
+                    val playlistsJob = async {
+                        if (filter == SearchFilter.SONGS) emptyList()
+                        else withTimeoutOrNull(5_000L) { NeteaseClient.searchPlaylists(q, 6) }.orEmpty()
+                    }
+                    val artistsJob = async {
+                        if (filter == SearchFilter.SONGS) emptyList()
+                        else withTimeoutOrNull(5_000L) { NeteaseClient.searchArtists(q, 3) }.orEmpty()
+                    }
+                    buildList {
+                        addAll(songsJob.await())
+                        artistsJob.await().forEach { artist ->
+                            add(
+                                SearchResult.Browse(
+                                    BrowseItem(
+                                        browseId = "$PREFIX_ARTIST:${artist.id}",
+                                        title = artist.name,
+                                        subtitle = "歌手 · 网易云音乐",
+                                        thumbnailUrl = artist.coverUrl,
+                                        type = BrowseType.ARTIST,
+                                    ),
+                                ),
+                            )
+                        }
+                        playlistsJob.await().forEach { pl ->
+                            add(
+                                SearchResult.Browse(
+                                    BrowseItem(
+                                        browseId = "$PREFIX_PLAYLIST:${pl.id}",
+                                        title = pl.name,
+                                        subtitle = if (pl.creatorName.isNotBlank()) "歌单 · ${pl.creatorName}" else "网易云歌单",
+                                        thumbnailUrl = pl.coverUrl,
+                                        type = BrowseType.PLAYLIST,
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+            YtMusicRepository.SearchPage(rows = rows, continuation = null)
+        }
+
+    override suspend fun searchSuggestions(input: String): List<String> = withContext(Dispatchers.IO) {
+        withTimeoutOrNull(4_000L) { NeteaseClient.searchSuggestions(input) }.orEmpty()
+    }
+
+    override suspend fun searchTypeahead(input: String): YtMusicRepository.SearchPage =
+        withContext(Dispatchers.IO) {
+            val q = input.trim()
+            if (q.isBlank()) return@withContext YtMusicRepository.SearchPage(emptyList(), null)
+            val cfgId = neteaseConfigId()
+            val songs = withTimeoutOrNull(4_000L) {
+                NeteaseClient.searchSongs(q, limit = 6).map { it.toSong(cfgId) }
+            }.orEmpty()
+            YtMusicRepository.SearchPage(
+                rows = songs.map { SearchResult.Track(it) },
+                continuation = null,
+            )
+        }
+
+    override suspend fun radio(videoId: String): List<Song> = withContext(Dispatchers.IO) {
+        val cfgId = neteaseConfigId()
+        val parsed = SourceRegistry.parseTrackKey(videoId)
+        val seedId: Long = when {
+            parsed != null && SourceRegistry.config(parsed.first)?.kind == SourceKind.NETEASE ->
+                parsed.second.toLongOrNull() ?: 0L
+            videoId.all { it.isDigit() } -> videoId.toLongOrNull() ?: 0L
+            else -> {
+                // Local or Bilibili track: look up title from smart playlists or local library
+                val known = BoomingSmartPlaylists.recentlyPlayed(40).firstOrNull { it.videoId == videoId }
+                    ?: BoomingSmartPlaylists.favorites(40).firstOrNull { it.videoId == videoId }
+                known?.let { NeteaseClient.resolveSongIdFor(it.videoId, it.title, it.artist) } ?: 0L
+            }
+        }
+
+        val tracks = withTimeoutOrNull(8_000L) {
+            if (seedId > 0L) {
+                NeteaseClient.getHeartbeatSongs(seedSongId = seedId, limit = 25)
+            } else {
+                NeteaseClient.getDailyRecommendedSongs(limit = 25)
+            }
+        }.orEmpty()
+
+        val songs = tracks.map {
+            it.toSong(cfgId).copy(
+                radioName = "心动电台",
+                playbackSource = "网易云相似电台",
+            )
+        }
+        if (songs.isNotEmpty()) return@withContext songs
+
+        // Bilibili fallback
+        val bCfg = biliConfigId()
+        withTimeoutOrNull(5_000L) {
+            BiliClient.getMusicChart(20).map { it.toSong(bCfg).copy(radioName = "B站音乐电台") }
+        }.orEmpty()
+    }
+
+    override suspend fun findArtistPageId(name: String): String? = withContext(Dispatchers.IO) {
+        val artist = withTimeoutOrNull(5_000L) {
+            NeteaseClient.searchArtists(name.trim(), limit = 5)
+        }.orEmpty().firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
+            ?: withTimeoutOrNull(5_000L) { NeteaseClient.searchArtists(name.trim(), limit = 1) }?.firstOrNull()
+        artist?.let { "$PREFIX_ARTIST:${it.id}" }
+    }
+
+    override suspend fun trackLinks(videoId: String): Song? = withContext(Dispatchers.IO) {
+        val parsed = SourceRegistry.parseTrackKey(videoId)
+        if (parsed != null && SourceRegistry.config(parsed.first)?.kind == SourceKind.NETEASE) {
+            val id = parsed.second.toLongOrNull() ?: return@withContext null
+            val detail = withTimeoutOrNull(4_000L) { NeteaseClient.getSongDetail(id) } ?: return@withContext null
+            val baseSong = detail.toSong(parsed.first)
+            val resolvedArtistId = baseSong.artistId ?: detail.artist
+                .split('/', '、', ',', '&')
+                .firstOrNull { it.isNotBlank() }
+                ?.let { findArtistPageId(it.trim()) }
+            return@withContext baseSong.copy(artistId = resolvedArtistId)
+        }
+        null
+    }
+
+    override suspend fun browseSongs(browseId: String): YtMusicRepository.SongPage =
+        withContext(Dispatchers.IO) {
+            val cfgId = neteaseConfigId()
+            when {
+                browseId.startsWith("$PREFIX_PLAYLIST:") -> {
+                    val plId = browseId.removePrefix("$PREFIX_PLAYLIST:").toLongOrNull() ?: 3778678L
+                    val songs = withTimeoutOrNull(8_000L) {
+                        NeteaseClient.getPlaylistTracks(plId, limit = 80).map { it.toSong(cfgId) }
+                    }.orEmpty()
+                    YtMusicRepository.SongPage(
+                        songs = songs,
+                        continuation = null,
+                        header = InnertubeParser.BrowseHeader(
+                            title = "网易云歌单",
+                            subtitle = "共 ${songs.size} 首",
+                            thumbnailUrl = songs.firstOrNull()?.thumbnailUrl,
+                        ),
+                    )
+                }
+                browseId.startsWith("$PREFIX_RADIO:") -> {
+                    val key = browseId.removePrefix("$PREFIX_RADIO:")
+                    val songs = loadDomesticRadioSongs(key)
+                    YtMusicRepository.SongPage(
+                        songs = songs,
+                        continuation = null,
+                        header = InnertubeParser.BrowseHeader(
+                            title = radioTitleFor(key),
+                            subtitle = "国内直连电台 · ${songs.size} 首",
+                            thumbnailUrl = songs.firstOrNull()?.thumbnailUrl,
+                        ),
+                    )
+                }
+                browseId.startsWith("$PREFIX_MOOD:") -> {
+                    val cat = browseId.removePrefix("$PREFIX_MOOD:")
+                    val pl = withTimeoutOrNull(6_000L) {
+                        NeteaseClient.getTopPlaylistsByCategory(cat, limit = 3)
+                    }.orEmpty().firstOrNull()
+                    val songs = pl?.let {
+                        withTimeoutOrNull(7_000L) {
+                            NeteaseClient.getPlaylistTracks(it.id, 50).map { t -> t.toSong(cfgId) }
+                        }.orEmpty()
+                    }.orEmpty()
+                    YtMusicRepository.SongPage(
+                        songs = songs,
+                        continuation = null,
+                        header = InnertubeParser.BrowseHeader(
+                            title = pl?.name ?: "$cat 精选电台",
+                            subtitle = "分类精选 · ${songs.size} 首",
+                            thumbnailUrl = pl?.coverUrl ?: songs.firstOrNull()?.thumbnailUrl,
+                        ),
+                    )
+                }
+                browseId.startsWith("$PREFIX_ARTIST:") -> {
+                    val artistId = browseId.removePrefix("$PREFIX_ARTIST:").toLongOrNull() ?: 0L
+                    val info = withTimeoutOrNull(6_000L) { NeteaseClient.getArtistDetail(artistId) }
+                    val songs = info?.topSongs?.map { it.toSong(cfgId) }.orEmpty()
+                    YtMusicRepository.SongPage(
+                        songs = songs,
+                        continuation = null,
+                        header = InnertubeParser.BrowseHeader(
+                            title = info?.name ?: "歌手热门",
+                            subtitle = "热门单曲 · ${songs.size} 首",
+                            thumbnailUrl = info?.coverUrl,
+                        ),
+                        description = info?.description?.takeIf { it.isNotBlank() },
+                    )
+                }
+                browseId.startsWith("$PREFIX_KUGOU_PLAYLIST:") -> {
+                    val gcid = browseId.removePrefix("$PREFIX_KUGOU_PLAYLIST:")
+                    val kCfg = kugouConfigId()
+                    val songs = withTimeoutOrNull(8_000L) {
+                        com.music.nightingale.data.domestic.KugouConceptClient.getUserPlaylistTracks(gcid, 80)
+                            .map { with(com.music.nightingale.data.sources.KugouConceptSource.Companion) { it.toSong(kCfg) } }
+                    }.orEmpty()
+                    YtMusicRepository.SongPage(
+                        songs = songs,
+                        continuation = null,
+                        header = InnertubeParser.BrowseHeader(
+                            title = "酷狗歌单",
+                            subtitle = "共 ${songs.size} 首",
+                            thumbnailUrl = songs.firstOrNull()?.thumbnailUrl,
+                        ),
+                    )
+                }
+                browseId.startsWith("$PREFIX_BILI_FAV:") -> {
+                    val mediaId = browseId.removePrefix("$PREFIX_BILI_FAV:").toLongOrNull() ?: 0L
+                    val bCfg = biliConfigId()
+                    val songs = withTimeoutOrNull(8_000L) {
+                        BiliClient.getFavFolderTracks(mediaId, 40).map { it.toSong(bCfg) }
+                    }.orEmpty()
+                    YtMusicRepository.SongPage(
+                        songs = songs,
+                        continuation = null,
+                        header = InnertubeParser.BrowseHeader(
+                            title = "B站收藏夹",
+                            subtitle = "共 ${songs.size} 个",
+                            thumbnailUrl = songs.firstOrNull()?.thumbnailUrl,
+                        ),
+                    )
+                }
+                browseId == YtMusicRepository.LIKED_MUSIC -> {
+                    val combined = loadAllLikedSongs()
+                    YtMusicRepository.SongPage(
+                        songs = combined,
+                        continuation = null,
+                        header = InnertubeParser.BrowseHeader(
+                            title = "我喜欢的音乐",
+                            subtitle = "共 ${combined.size} 首",
+                            thumbnailUrl = combined.firstOrNull()?.thumbnailUrl,
+                        ),
+                    )
+                }
+                else -> {
+                    // Fallback: treat numeric id as Netease playlist, else load Heartbeat radio
+                    val numericId = browseId.toLongOrNull()
+                    val songs = if (numericId != null) {
+                        withTimeoutOrNull(7_000L) {
+                            NeteaseClient.getPlaylistTracks(numericId, 50).map { it.toSong(cfgId) }
+                        }.orEmpty()
+                    } else {
+                        loadDomesticRadioSongs("heartbeat")
+                    }
+                    YtMusicRepository.SongPage(songs = songs, continuation = null)
+                }
+            }
+        }
+
+    override suspend fun artistPage(browseId: String): ArtistPage = withContext(Dispatchers.IO) {
+        val cfgId = neteaseConfigId()
+        val artistId = browseId.removePrefix("$PREFIX_ARTIST:").toLongOrNull()
+        val info = if (artistId != null) {
+            withTimeoutOrNull(7_000L) { NeteaseClient.getArtistDetail(artistId) }
+        } else {
+            null
+        }
+        val songs = info?.topSongs?.map { it.toSong(cfgId) }.orEmpty()
+        ArtistPage(
+            songs = songs,
+            moreSongsBrowseId = null,
+            sections = emptyList(),
+            thumbnailUrl = info?.coverUrl,
+            name = info?.name,
+            description = info?.description?.takeIf { it.isNotBlank() },
+            radio = songs.firstOrNull()?.let { first ->
+                WatchTarget(playlistId = "$PREFIX_RADIO:heartbeat", videoId = first.videoId)
+            },
+            shuffle = songs.firstOrNull()?.let { first ->
+                WatchTarget(playlistId = browseId, videoId = first.videoId)
+            },
+        )
+    }
+
+    override suspend fun watchQueue(target: WatchTarget): List<Song> = withContext(Dispatchers.IO) {
+        val pid = target.playlistId
+        if (pid.startsWith("$PREFIX_ARTIST:") ||
+            pid.startsWith("$PREFIX_PLAYLIST:") ||
+            pid.startsWith("$PREFIX_KUGOU_PLAYLIST:") ||
+            pid.startsWith("$PREFIX_BILI_FAV:")
+        ) {
+            val songs = browseSongs(pid).songs
+            if (songs.isNotEmpty()) return@withContext songs.shuffled()
+        }
+        if (!target.videoId.isNullOrBlank()) {
+            val fromSeed = radio(target.videoId!!)
+            if (fromSeed.isNotEmpty()) return@withContext fromSeed
+        }
+        browseSongs(pid).songs
+    }
+
+    override suspend fun mixedForYou(): List<ShelfItem> = withContext(Dispatchers.IO) {
+        val playlists = withTimeoutOrNull(5_000L) {
+            NeteaseClient.getTopPlaylistsByCategory("全部", limit = 6)
+        }.orEmpty()
+        val covers = playlists.mapNotNull { it.coverUrl }
+
+        val stations = listOf(
+            Triple("心动模式电台", "网易云心动推荐 · 智能相似连播", "$PREFIX_RADIO:heartbeat"),
+            Triple("私人漫游电台", "每日新鲜好歌 · 无限漫游", "$PREFIX_RADIO:roam"),
+            Triple("华语流行电台", "热播华语金曲与新作", "$PREFIX_RADIO:华语"),
+            Triple("深夜助眠电台", "安静舒缓 · 夜晚伴眠", "$PREFIX_RADIO:安静"),
+            Triple("学习专注电台", "轻音乐与纯音乐氛围", "$PREFIX_RADIO:轻音乐"),
+            Triple("ACG 二次元电台", "动漫原声与 B站热门", "$PREFIX_RADIO:ACG"),
+            Triple("飙升新歌电台", "全网热度飙升榜单", "$PREFIX_RADIO:soaring"),
+            Triple("B站音乐区电台", "Bilibili 热门音乐翻唱与原创", "$PREFIX_RADIO:bili"),
+        )
+
+        stations.mapIndexed { idx, (title, subtitle, browseId) ->
+            ShelfItem(
+                title = title,
+                subtitle = subtitle,
+                thumbnailUrl = covers.getOrNull(idx % covers.size.coerceAtLeast(1)),
+                videoId = null,
+                browseId = browseId,
+            )
+        }
+    }
+
+    override suspend fun mixedForYouKeyed(): List<KeyedMix> {
+        val englishNames = listOf(
+            "My Supermix",
+            "Discover Mix",
+            "Replay Mix",
+            "Chill Mix",
+            "Focus Mix",
+            "Energy Mix",
+            "New Release Mix",
+            "Workout Mix",
+        )
+        return mixedForYou().mapIndexed { idx, item ->
+            KeyedMix(item = item, englishTitle = englishNames.getOrElse(idx) { item.title })
+        }
+    }
+
+    private suspend fun loadAllLikedSongs(): List<Song> = coroutineScope {
+        val nCfg = neteaseConfigId()
+        val kCfg = kugouConfigId()
+        val neteaseLikesDef = async {
+            if (!NeteaseCookieStore.isLoggedIn) return@async emptyList()
+            withTimeoutOrNull(7_000L) {
+                val uid = NeteaseClient.getAccountUid() ?: return@withTimeoutOrNull emptyList()
+                val likePl = NeteaseClient.getUserPlaylists(uid, limit = 5).firstOrNull()
+                    ?: return@withTimeoutOrNull emptyList()
+                NeteaseClient.getPlaylistTracks(likePl.id, limit = 60).map { it.toSong(nCfg) }
+            }.orEmpty()
+        }
+        val kugouLikesDef = async {
+            if (!com.music.nightingale.data.domestic.KugouConceptStore.isLoggedIn) return@async emptyList()
+            withTimeoutOrNull(7_000L) {
+                val likePl = com.music.nightingale.data.domestic.KugouConceptClient.getUserPlaylists()
+                    .firstOrNull { it.isLikeList } ?: return@withTimeoutOrNull emptyList()
+                com.music.nightingale.data.domestic.KugouConceptClient.getUserPlaylistTracks(likePl.globalCollectionId, 60)
+                    .map { with(com.music.nightingale.data.sources.KugouConceptSource.Companion) { it.toSong(kCfg) } }
+            }.orEmpty()
+        }
+        val localFavs = BoomingSmartPlaylists.favorites(100)
+        val merged = LinkedHashMap<String, Song>()
+        (neteaseLikesDef.await() + kugouLikesDef.await() + localFavs).forEach { s ->
+            merged.putIfAbsent(s.videoId, s)
+        }
+        merged.values.toList()
+    }
+
+    override suspend fun library(): LibraryPage = withContext(Dispatchers.IO) {
+        val nCfg = neteaseConfigId()
+        val recent = BoomingSmartPlaylists.recentlyPlayed(50)
+        val local = if (LocalMediaRepository.hasStoragePermission(appContext)) {
+            runCatching { LocalMediaRepository.getLocalMusic(appContext) }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
+        val (neteasePlaylists, kugouPlaylists, biliFolders) = coroutineScope {
+            val nDef = async {
+                if (!NeteaseCookieStore.isLoggedIn) return@async emptyList()
+                withTimeoutOrNull(7_000L) {
+                    val uid = NeteaseClient.getAccountUid() ?: return@withTimeoutOrNull emptyList()
+                    NeteaseClient.getUserPlaylists(uid, limit = 50)
+                }.orEmpty()
+            }
+            val kDef = async {
+                if (!com.music.nightingale.data.domestic.KugouConceptStore.isLoggedIn) return@async emptyList()
+                withTimeoutOrNull(7_000L) {
+                    com.music.nightingale.data.domestic.KugouConceptClient.getUserPlaylists()
+                }.orEmpty()
+            }
+            val bDef = async {
+                if (!BiliCookieStore.isLoggedIn) return@async emptyList()
+                withTimeoutOrNull(7_000L) {
+                    BiliClient.getUserFavFolders()
+                }.orEmpty()
+            }
+            Triple(nDef.await(), kDef.await(), bDef.await())
+        }
+
+        // Load liked songs from logged-in Netease "我喜欢的音乐" + local favorites
+        val neteaseLikedSongs = neteasePlaylists.firstOrNull()?.let { likePl ->
+            withTimeoutOrNull(6_000L) {
+                NeteaseClient.getPlaylistTracks(likePl.id, limit = 50).map { it.toSong(nCfg) }
+            }.orEmpty()
+        }.orEmpty()
+        val localFavs = BoomingSmartPlaylists.favorites(100)
+        val allLiked = LinkedHashMap<String, Song>().apply {
+            (neteaseLikedSongs + localFavs).forEach { putIfAbsent(it.videoId, it) }
+        }.values.toList()
+
+        val allPlaylistCards = buildList {
+            // Always show a combined "我喜欢的音乐" entry when any likes exist and Netease didn't already put one first
+            if (neteasePlaylists.isEmpty() && allLiked.isNotEmpty()) {
+                add(
+                    ShelfItem(
+                        title = "我喜欢的音乐",
+                        subtitle = "共 ${allLiked.size} 首",
+                        thumbnailUrl = allLiked.firstOrNull()?.thumbnailUrl,
+                        videoId = null,
+                        browseId = YtMusicRepository.LIKED_MUSIC,
+                    ),
+                )
+            }
+            neteasePlaylists.forEach { pl ->
+                add(
+                    ShelfItem(
+                        title = pl.name,
+                        subtitle = "网易云 · ${pl.trackCount} 首",
+                        thumbnailUrl = pl.coverUrl,
+                        videoId = null,
+                        browseId = "$PREFIX_PLAYLIST:${pl.id}",
+                    ),
+                )
+            }
+            kugouPlaylists.forEach { pl ->
+                add(
+                    ShelfItem(
+                        title = pl.name,
+                        subtitle = "酷狗概念版 · ${pl.count} 首",
+                        thumbnailUrl = pl.coverUrl,
+                        videoId = null,
+                        browseId = "$PREFIX_KUGOU_PLAYLIST:${pl.globalCollectionId}",
+                    ),
+                )
+            }
+            biliFolders.forEach { folder ->
+                add(
+                    ShelfItem(
+                        title = folder.title,
+                        subtitle = "B站收藏夹 · ${folder.mediaCount} 个",
+                        thumbnailUrl = folder.coverUrl,
+                        videoId = null,
+                        browseId = "$PREFIX_BILI_FAV:${folder.id}",
+                    ),
+                )
+            }
+        }
+
+        val shelves = buildList {
+            if (allPlaylistCards.isNotEmpty()) {
+                add(
+                    HomeShelf(
+                        title = YtMusicRepository.PLAYLISTS_SHELF,
+                        items = allPlaylistCards,
+                        subtitle = "已登录平台自建歌单与我喜欢",
+                        layout = ShelfLayout.CARDS,
+                    ),
+                )
+            }
+            if (allLiked.isNotEmpty()) {
+                add(
+                    HomeShelf(
+                        title = "我喜欢的音乐",
+                        items = allLiked.take(20).map(::songToShelfItem),
+                        subtitle = "同步自已登录平台与本地红心",
+                        layout = ShelfLayout.LIST,
+                    ),
+                )
+            }
+            if (recent.isNotEmpty()) {
+                add(HomeShelf("最近播放", recent.map(::songToShelfItem), "智能聆听记录", layout = ShelfLayout.LIST))
+            }
+        }
+        LibraryPage(
+            likedSongs = allLiked,
+            librarySongs = local.take(100),
+            shelves = shelves,
+            likedContinuation = null,
+        )
+    }
+
+    override suspend fun recentHistory(): List<Song> = BoomingSmartPlaylists.recentlyPlayed(50)
+
+    private suspend fun loadDomesticRadioSongs(key: String): List<Song> {
+        val cfgId = neteaseConfigId()
+        return when (key) {
+            "heartbeat" -> {
+                val seed = BoomingSmartPlaylists.favorites(5).firstOrNull()
+                    ?: BoomingSmartPlaylists.recentlyPlayed(5).firstOrNull()
+                val seedId = seed?.let { NeteaseClient.resolveSongIdFor(it.videoId, it.title, it.artist) } ?: 0L
+                val tracks = withTimeoutOrNull(8_000L) {
+                    if (seedId > 0L) NeteaseClient.getHeartbeatSongs(seedId, limit = 30)
+                    else NeteaseClient.getDailyRecommendedSongs(limit = 30)
+                }.orEmpty()
+                tracks.map { it.toSong(cfgId).copy(radioName = "心动模式电台") }
+            }
+            "roam" -> {
+                val tracks = withTimeoutOrNull(7_000L) {
+                    NeteaseClient.getPersonalizedNewSongs(limit = 30)
+                }.orEmpty()
+                tracks.map { it.toSong(cfgId).copy(radioName = "私人漫游电台") }
+            }
+            "soaring" -> {
+                // Netease Soaring Chart (飙升榜 19723756)
+                val tracks = withTimeoutOrNull(7_000L) {
+                    NeteaseClient.getPlaylistTracks(19723756L, 35)
+                }.orEmpty()
+                tracks.map { it.toSong(cfgId).copy(radioName = "飙升热歌电台") }
+            }
+            "bili" -> {
+                val bCfg = biliConfigId()
+                withTimeoutOrNull(7_000L) {
+                    BiliClient.getMusicChart(25).map { it.toSong(bCfg).copy(radioName = "B站音乐区电台") }
+                }.orEmpty()
+            }
+            else -> {
+                // Category-based radio (华语 / 安静 / 轻音乐 / ACG / etc.)
+                val pl = withTimeoutOrNull(6_000L) {
+                    NeteaseClient.getTopPlaylistsByCategory(key, limit = 3)
+                }.orEmpty().firstOrNull()
+                val tracks = pl?.let {
+                    withTimeoutOrNull(7_000L) { NeteaseClient.getPlaylistTracks(it.id, 35) }.orEmpty()
+                }.orEmpty()
+                tracks.map { it.toSong(cfgId).copy(radioName = "${key}电台") }
+            }
+        }
+    }
+
+    private fun radioTitleFor(key: String): String = when (key) {
+        "heartbeat" -> "心动模式电台"
+        "roam" -> "私人漫游电台"
+        "soaring" -> "飙升热歌电台"
+        "bili" -> "B站音乐区电台"
+        else -> "${key}电台"
+    }
+
+    private fun songToShelfItem(song: Song): ShelfItem = ShelfItem(
+        title = song.title,
+        subtitle = song.artist,
+        thumbnailUrl = song.thumbnailUrl,
+        videoId = song.videoId,
+        browseId = null,
+        isVideo = false,
+    )
+
+    private fun playlistToShelfItem(pl: NeteaseClient.NeteasePlaylistSummary): ShelfItem = ShelfItem(
+        title = pl.name,
+        subtitle = if (pl.creatorName.isNotBlank()) pl.creatorName else "${pl.trackCount} 首歌曲",
+        thumbnailUrl = pl.coverUrl,
+        videoId = null,
+        browseId = "$PREFIX_PLAYLIST:${pl.id}",
+        isVideo = false,
+    )
+
+    companion object {
+        const val PREFIX_PLAYLIST = "cn_pl"
+        const val PREFIX_KUGOU_PLAYLIST = "kugou_pl"
+        const val PREFIX_BILI_FAV = "bili_fav"
+        const val PREFIX_RADIO = "cn_radio"
+        const val PREFIX_MOOD = "cn_mood"
+        const val PREFIX_ARTIST = "cn_artist"
+    }
+}

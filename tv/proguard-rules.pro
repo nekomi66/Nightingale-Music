@@ -1,0 +1,5 @@
+-dontwarn javax.annotation.**
+-dontwarn org.codehaus.mojo.animal_sniffer.**
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-keep class nya.nekomi.music.tv.** { *; }

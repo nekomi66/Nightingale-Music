@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <!--
+      Kugou's login_by_token endpoint is served over HTTP by upstream
+      (develop202/kgcheckin uses the same endpoint). Keep this exception
+      for the domestic media CDNs that still hand out HTTP-only audio URLs.
+      Their HTTPS endpoints either do not exist or fail certificate validation
+      (for example Kugou's fs.youthandroid2.kugou.com). Other hosts stay HTTPS.
+    -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">kugou.com</domain>
+        <domain includeSubdomains="true">bilivideo.com</domain>
+        <domain includeSubdomains="true">bilivideo.cn</domain>
+        <domain includeSubdomains="true">qishui.com</domain>
+        <domain includeSubdomains="true">douyinvod.com</domain>
+        <domain includeSubdomains="true">byteimg.com</domain>
+        <domain includeSubdomains="true">bytegecko.com</domain>
+        <domain includeSubdomains="true">zjcdn.com</domain>
+        <domain includeSubdomains="true">pstatp.com</domain>
+        <domain includeSubdomains="true">snssdk.com</domain>
+        <domain includeSubdomains="true">saavncdn.com</domain>
+    </domain-config>
+</network-security-config>
