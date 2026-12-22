@@ -5,7 +5,6 @@ import android.content.SharedPreferences
 import android.util.Base64
 import com.music.nightingale.auth.EncryptedPrefs
 import com.music.nightingale.data.Http
-import com.music.nightingale.data.neri.NeteaseClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -13,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -22,6 +22,8 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Encrypted credential & configuration store for Soda Music (汽水音乐 / Luna).
@@ -35,6 +37,7 @@ object SodaMusicStore {
     private const val KEY_AUTO_CHECKIN = "auto_checkin"
     private const val KEY_LAST_DAY = "last_day"
     private const val KEY_LAST_MSG = "last_msg"
+    private const val KEY_IID = "install_id"
 
     private var prefs: SharedPreferences? = null
 
@@ -45,6 +48,7 @@ object SodaMusicStore {
         val autoCheckInEnabled: Boolean = true,
         val lastCheckInDay: String = "",
         val lastCheckInMessage: String = "",
+        val installId: String = "",
     ) {
         val isLoggedIn: Boolean
             get() = sodaIsSessionCookie(cookie)
@@ -65,6 +69,7 @@ object SodaMusicStore {
             autoCheckInEnabled = store.getBoolean(KEY_AUTO_CHECKIN, true),
             lastCheckInDay = store.getString(KEY_LAST_DAY, "").orEmpty(),
             lastCheckInMessage = store.getString(KEY_LAST_MSG, "").orEmpty(),
+            installId = store.getString(KEY_IID, "").orEmpty(),
         )
     }
 
@@ -89,6 +94,28 @@ object SodaMusicStore {
             ?.putString(KEY_LAST_DAY, next.lastCheckInDay)
             ?.putString(KEY_LAST_MSG, next.lastCheckInMessage)
             ?.apply()
+        if (accountChanged) SodaMusicClient.resetFeedState()
+    }
+
+    /**
+     * Stable per-install id used as the passport `iid`. The same value must be
+     * pinned for a QR creation and all its polls; a persisted value also avoids
+     * sharing one hard-coded iid across every device (which triggers risk
+     * control / error 7).
+     */
+    fun installId(): String {
+        val existing = _state.value.installId
+        if (existing.isNotBlank()) return existing
+        val generated = generateInstallId()
+        _state.value = _state.value.copy(installId = generated)
+        prefs?.edit()?.putString(KEY_IID, generated)?.apply()
+        return generated
+    }
+
+    private fun generateInstallId(): String {
+        val random = java.security.SecureRandom()
+        val value = 1_000_000_000_000_000L + (random.nextLong() and Long.MAX_VALUE) % 9_000_000_000_000_000L
+        return value.toString()
     }
 
     fun setAutoCheckInEnabled(enabled: Boolean) {
@@ -111,10 +138,16 @@ object SodaMusicStore {
 
     fun clear() {
         val auto = _state.value.autoCheckInEnabled
-        _state.value = Config(autoCheckInEnabled = auto)
+        val installId = _state.value.installId
+        _state.value = Config(autoCheckInEnabled = auto, installId = installId)
         // Keep the user's switch across clears; the old `clear()` reset it
         // to the default on the next launch.
-        prefs?.edit()?.clear()?.putBoolean(KEY_AUTO_CHECKIN, auto)?.apply()
+        prefs?.edit()
+            ?.clear()
+            ?.putBoolean(KEY_AUTO_CHECKIN, auto)
+            ?.putString(KEY_IID, installId)
+            ?.apply()
+        SodaMusicClient.resetFeedState()
     }
 }
 
@@ -145,7 +178,7 @@ internal fun sodaCookieValue(raw: String, key: String): String {
     return ""
 }
 
-private fun sodaSessionKey(raw: String): String =
+internal fun sodaSessionKey(raw: String): String =
     listOf("sessionid", "sessionid_ss", "sid_tt", "sid_guard")
         .map { sodaCookieValue(raw, it) }
         .firstOrNull { it.isNotBlank() }
@@ -178,6 +211,58 @@ data class SodaSession(
     val vipStage: String,
 )
 
+data class SodaSearchResult(
+    val tracks: List<SodaTrack>,
+    val error: String? = null,
+    val requiresLogin: Boolean = false,
+    val rateLimited: Boolean = false,
+)
+
+data class SodaUserPlaylistsResult(
+    val playlists: List<SodaPlaylist>,
+    val error: String? = null,
+    val requiresLogin: Boolean = false,
+    val rateLimited: Boolean = false,
+)
+
+data class SodaPlaylistTracksResult(
+    val playlistId: String,
+    val title: String? = null,
+    val tracks: List<SodaTrack>,
+    val nextCursor: String = "",
+    val hasMore: Boolean = false,
+    val total: Int = 0,
+    val error: String? = null,
+    val requiresLogin: Boolean = false,
+    val rateLimited: Boolean = false,
+)
+
+/**
+ * One in-flight QR login. [cookies] is the isolated cookie jar for this QR
+ * attempt (never the app-wide CookieManager), and [initialCookies] is the
+ * snapshot used to tell a newly issued session cookie from stale ones.
+ */
+data class SodaQrLoginHandle(
+    val token: String,
+    val scanContent: String,
+    val iid: String,
+    val cookies: Map<String, String>,
+    val initialCookies: Map<String, String> = cookies,
+    val expiresAtSec: Long = 0L,
+)
+
+data class SodaQrCreateResult(
+    val handle: SodaQrLoginHandle? = null,
+    val error: String = "",
+)
+
+data class SodaQrPollResult(
+    val status: SodaQrStatus,
+    val cookies: Map<String, String> = emptyMap(),
+    val session: SodaSession? = null,
+    val message: String = "",
+)
+
 /**
  * Soda Music (汽水音乐 / ByteDance Luna) Kotlin client.
  *
@@ -193,12 +278,30 @@ object SodaMusicClient {
 
     private const val DEFAULT_API_HOST = "https://api.qishui.com"
     private const val FALLBACK_API_HOST = "https://beta-luna.douyin.com"
+    private const val WEB_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     private const val LUNA_UA =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) SodaMusic/3.7.0 Chrome/120.0.0.0 Safari/537.36"
     private const val PC_UA = "LunaPC/3.0.0(290101097)"
+    private const val APP_UA = "Luna/19.1.0 Android"
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val BEIJING_ZONE = ZoneId.of("Asia/Shanghai")
     private val DAY_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.US)
+    private val passportClient by lazy {
+        Http.transportClient.newBuilder().followRedirects(false).build()
+    }
+    private val feedStates = ConcurrentHashMap<String, SodaFeedState>()
+    private val feedLock = Any()
+    @Volatile
+    private var activeFeedIdentity: String? = null
+
+    /** Clears per-account/mode feed cursors; called on account switch or logout. */
+    fun resetFeedState() {
+        synchronized(feedLock) {
+            feedStates.clear()
+            activeFeedIdentity = null
+        }
+    }
 
     private fun apiBase(): String =
         SodaMusicStore.state.value.customBaseUrl.takeIf { it.startsWith("http") } ?: DEFAULT_API_HOST
@@ -209,20 +312,31 @@ object SodaMusicClient {
         "Accept-Encoding" to "identity",
     )
 
-    private fun requestLuna(
+    private data class LunaResult(
+        val body: String?,
+        val httpCode: Int = 0,
+        val error: String? = null,
+    )
+
+    private fun executeLuna(
         path: String,
         query: Map<String, String> = emptyMap(),
         jsonBody: String? = null,
         hostOverride: String? = null,
         cookieOverride: String? = null,
         userAgent: String = LUNA_UA,
-    ): String? {
+    ): LunaResult {
         val base = hostOverride ?: apiBase()
-        val urlBuilder = "$base$path".toHttpUrl().newBuilder()
-        query.forEach { (k, v) -> urlBuilder.addQueryParameter(k, v) }
+        val url = runCatching {
+            "$base$path".toHttpUrl().newBuilder().apply {
+                query.forEach { (k, v) -> addQueryParameter(k, v) }
+            }.build()
+        }.getOrElse {
+            return LunaResult(null, error = "汽水音乐请求地址无效")
+        }
         val cookie = cookieOverride ?: SodaMusicStore.state.value.cookie
         val reqBuilder = Request.Builder()
-            .url(urlBuilder.build())
+            .url(url)
             .header("User-Agent", userAgent)
             .header("Referer", "https://music.douyin.com/")
             .header("Origin", "https://music.douyin.com")
@@ -236,11 +350,63 @@ object SodaMusicClient {
         } else {
             reqBuilder.get()
         }
-        return runCatching {
+        return try {
             Http.apiClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) null else resp.body.string().takeIf { it.isNotBlank() }
+                val text = resp.body.string()
+                if (!resp.isSuccessful) {
+                    LunaResult(null, resp.code, "汽水音乐请求失败：HTTP ${resp.code}")
+                } else {
+                    LunaResult(
+                        body = text.takeIf { it.isNotBlank() },
+                        httpCode = resp.code,
+                        error = if (text.isBlank()) "汽水音乐返回了空响应（HTTP ${resp.code}）" else null,
+                    )
+                }
             }
-        }.getOrNull()
+        } catch (e: Exception) {
+            LunaResult(null, error = e.message?.takeIf { it.isNotBlank() } ?: "汽水音乐网络请求失败")
+        }
+    }
+
+    private fun requestLuna(
+        path: String,
+        query: Map<String, String> = emptyMap(),
+        jsonBody: String? = null,
+        hostOverride: String? = null,
+        cookieOverride: String? = null,
+        userAgent: String = LUNA_UA,
+    ): String? = executeLuna(
+        path = path,
+        query = query,
+        jsonBody = jsonBody,
+        hostOverride = hostOverride,
+        cookieOverride = cookieOverride,
+        userAgent = userAgent,
+    ).body
+
+    private fun lunaWithFallback(
+        path: String,
+        query: Map<String, String> = emptyMap(),
+        jsonBody: String? = null,
+        cookieOverride: String? = null,
+        userAgent: String = LUNA_UA,
+    ): LunaResult {
+        val first = executeLuna(
+            path = path,
+            query = query,
+            jsonBody = jsonBody,
+            cookieOverride = cookieOverride,
+            userAgent = userAgent,
+        )
+        if (first.body != null) return first
+        return executeLuna(
+            path = path,
+            query = query,
+            jsonBody = jsonBody,
+            hostOverride = FALLBACK_API_HOST,
+            cookieOverride = cookieOverride,
+            userAgent = userAgent,
+        )
     }
 
     private fun md5Hex(value: String): String =
@@ -248,56 +414,174 @@ object SodaMusicClient {
             .digest(value.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
 
-    /** Searches Soda Music tracks (`/luna/pc/search/track`). */
-    suspend fun searchTracks(query: String, limit: Int = 20): List<SodaTrack> = withContext(Dispatchers.IO) {
-        val q = query.trim()
-        if (q.isBlank()) return@withContext emptyList()
-        val raw = requestLuna(
-            path = "/luna/pc/search/track",
-            query = mapOf("q" to q, "cursor" to "", "search_method" to "input"),
-        ) ?: run {
-            currentCoroutineContext().ensureActive()
-            requestLuna(
-                path = "/luna/pc/search/track",
-                query = mapOf("q" to q, "cursor" to "", "search_method" to "input"),
-                hostOverride = FALLBACK_API_HOST,
+    /**
+     * Searches Soda Music tracks via the official anonymous endpoint
+     * `/luna/search/track` (the pc variant returns 200 + 0 bytes, and
+     * `debug_params` must never be sent). The detailed overload exposes the
+     * explicit login/risk error instead of silently returning an empty list.
+     */
+    suspend fun searchTracks(query: String, limit: Int = 20): List<SodaTrack> =
+        searchTracksResult(query, limit).tracks
+
+    suspend fun searchTracksResult(query: String, limit: Int = 20): SodaSearchResult =
+        withContext(Dispatchers.IO) {
+            val q = query.trim()
+            if (q.isBlank()) return@withContext SodaSearchResult(emptyList())
+            val params = buildSodaSearchQuery(
+                query = q,
+                cursor = "0",
+                searchId = UUID.randomUUID().toString(),
+            )
+            var result = executeLuna("/luna/search/track", query = params)
+            if (result.body == null) {
+                currentCoroutineContext().ensureActive()
+                result = executeLuna(
+                    "/luna/search/track",
+                    query = params,
+                    hostOverride = FALLBACK_API_HOST,
+                )
+            }
+            val raw = result.body ?: return@withContext SodaSearchResult(
+                tracks = emptyList(),
+                error = result.error ?: "汽水音乐搜索未返回数据（可能触发风控或需要登录）",
+            )
+            val parsed = parseSodaSearchResponse(raw)
+            val error = parsed.error
+            SodaSearchResult(
+                tracks = parsed.tracks.take(limit),
+                error = error?.message,
+                requiresLogin = error?.requiresLogin == true,
+                rateLimited = error?.riskControlled == true,
             )
         }
-        val tracks = raw?.let(::parseSearchTracks).orEmpty()
-        tracks.take(limit)
+
+    /**
+     * Fetches the logged-in account's playlists (`/luna/pc/me/playlist`).
+     * The result distinguishes an empty library from an API/login error.
+     */
+    suspend fun getUserPlaylists(): SodaUserPlaylistsResult = withContext(Dispatchers.IO) {
+        val cookie = SodaMusicStore.state.value.cookie
+        if (!SodaMusicStore.isLoggedIn) {
+            return@withContext SodaUserPlaylistsResult(
+                playlists = emptyList(),
+                error = "请先登录汽水音乐",
+                requiresLogin = true,
+            )
+        }
+        val result = lunaWithFallback(
+            path = "/luna/pc/me/playlist",
+            query = buildSodaUserPlaylistsQuery(),
+            cookieOverride = cookie,
+            userAgent = PC_UA,
+        )
+        val raw = result.body ?: return@withContext SodaUserPlaylistsResult(
+            playlists = emptyList(),
+            error = result.error ?: "汽水音乐歌单请求失败",
+        )
+        val parsed = parseSodaUserPlaylistsResponse(raw)
+        val error = parsed.error
+        SodaUserPlaylistsResult(
+            playlists = parsed.playlists,
+            error = error?.message,
+            requiresLogin = error?.requiresLogin == true,
+            rateLimited = error?.riskControlled == true,
+        )
+    }
+
+    /**
+     * Fetches a playlist's tracks (`POST /luna/playlist/detail`).
+     * Works for public playlists and, with the account cookie, for the
+     * personal "我喜欢的音乐" playlist (`type=1`). Pass the returned
+     * [SodaPlaylistTracksResult.nextCursor] back as [cursor] for more pages.
+     */
+    suspend fun getPlaylistTracks(
+        playlistId: String,
+        limit: Int = 100,
+        cursor: String = "",
+    ): SodaPlaylistTracksResult = withContext(Dispatchers.IO) {
+        val id = playlistId.trim()
+        if (id.isBlank()) {
+            return@withContext SodaPlaylistTracksResult(
+                playlistId = id,
+                tracks = emptyList(),
+                error = "歌单 ID 为空",
+            )
+        }
+        val count = limit.coerceIn(1, 200)
+        val body = buildSodaPlaylistDetailBody(id, count, cursor)
+        // Reference app clients POST app routes to beta-luna.douyin.com; fall
+        // back to the public API host when that host is unreachable.
+        var result = executeLuna(
+            path = "/luna/playlist/detail",
+            jsonBody = body,
+            hostOverride = FALLBACK_API_HOST,
+            userAgent = APP_UA,
+        )
+        if (result.body == null) {
+            currentCoroutineContext().ensureActive()
+            result = executeLuna(
+                path = "/luna/playlist/detail",
+                jsonBody = body,
+                userAgent = APP_UA,
+            )
+        }
+        val raw = result.body ?: return@withContext SodaPlaylistTracksResult(
+            playlistId = id,
+            tracks = emptyList(),
+            error = result.error ?: "汽水音乐歌单详情请求失败",
+        )
+        val parsed = parseSodaPlaylistDetailResponse(raw, requestedCursor = cursor)
+        val error = parsed.error
+        SodaPlaylistTracksResult(
+            playlistId = id,
+            title = parsed.title,
+            tracks = parsed.tracks,
+            nextCursor = parsed.nextCursor,
+            hasMore = parsed.hasMore,
+            total = parsed.total,
+            error = error?.message,
+            requiresLogin = error?.requiresLogin == true,
+            rateLimited = error?.riskControlled == true,
+        )
     }
 
     /** Fetches Soda Music recommendation feed (`/luna/pc/feed/song-tab`: default / familiar / fresh). */
     suspend fun getRecommendationFeed(mode: String = "default", limit: Int = 20): List<SodaTrack> =
         withContext(Dispatchers.IO) {
-            val body = JSONObject().apply {
-                put("is_first_request", true)
-                put("played_media", org.json.JSONArray())
-                put("is_did_first_request", false)
-                put("feed_counts", JSONObject().put("mix_session_count", 1))
-                if (mode == "familiar" || mode == "fresh") {
-                    put("feed_preference", JSONObject().put("preference_mode", mode))
+            val accountKey = sodaSessionKey(SodaMusicStore.state.value.cookie).ifBlank { "guest" }
+            val key = "$accountKey|$mode"
+            synchronized(feedLock) {
+                if (activeFeedIdentity != key) {
+                    feedStates.clear()
+                    activeFeedIdentity = key
                 }
-            }.toString()
-            val raw = requestLuna("/luna/pc/feed/song-tab", jsonBody = body)
-                ?: run {
-                    currentCoroutineContext().ensureActive()
-                    requestLuna("/luna/pc/feed/song-tab", jsonBody = body, hostOverride = FALLBACK_API_HOST)
-                }
-                ?: return@withContext emptyList()
-            val root = runCatching { JSONObject(raw) }.getOrNull() ?: return@withContext emptyList()
-            val arr = root.optJSONArray("media") ?: root.optJSONArray("items") ?: return@withContext emptyList()
-            buildList {
-                for (i in 0 until arr.length()) {
-                    arr.optJSONObject(i)?.let(::parseTrackEntity)?.let(::add)
-                }
-            }.take(limit)
+            }
+            val state = sodaFeedStateFor(feedStates[key], accountKey, mode)
+            val body = buildSodaFeedRequestBody(state)
+            val result = lunaWithFallback(
+                path = "/luna/pc/feed/song-tab",
+                jsonBody = body,
+            )
+            val raw = result.body ?: return@withContext emptyList()
+            val parsed = parseSodaFeedResponse(raw)
+            if (parsed.error != null) return@withContext emptyList()
+            val tracks = parsed.tracks.take(limit)
+            feedStates[key] = advanceSodaFeedState(
+                state = state,
+                returnedTrackIds = parsed.tracks.map { it.id },
+            )
+            tracks
         }
 
     /**
-     * Resolves a Soda Music stream URL via `/luna/pc/track_v2` (unencrypted direct stream).
-     * Returns null on previews or when ByteDance gates playback so [SourceResolver] can pick
-     * the highest-quality full-length stream across all domestic platforms in parallel.
+     * Resolves a Soda Music stream URL.
+     *
+     * The public H5 endpoint `/luna/h5/track_v2?track_id=…&device_platform=web`
+     * is tried first (anonymous, browser UA, no cookie). The legacy pc variant
+     * and `/luna/h5/seo_track` remain as fallbacks; previews and encrypted
+     * variants are still rejected by [extractDirectStream].
+     * Returns null when ByteDance gates playback so [SourceResolver] can pick
+     * the highest-quality full-length stream across all domestic platforms.
      */
     suspend fun resolveStream(
         trackId: String,
@@ -306,40 +590,183 @@ object SodaMusicClient {
         preferLossless: Boolean = true,
         expectedDurationSec: Int = 0,
     ): SodaStream? = withContext(Dispatchers.IO) {
-        val raw = requestLuna(
+        val h5Query = buildSodaH5TrackQuery(trackId)
+        val h5Raw = lunaWithFallback(
+            path = "/luna/h5/track_v2",
+            query = h5Query,
+            cookieOverride = "",
+            userAgent = WEB_UA,
+        ).body
+        if (h5Raw != null) {
+            extractDirectStream(h5Raw, preferLossless, expectedDurationSec)?.let { return@withContext it }
+        }
+        currentCoroutineContext().ensureActive()
+        // Older client path; gated for anonymous requests but still useful for
+        // logged-in accounts on catalogue entries the H5 endpoint omits.
+        val pcRaw = lunaWithFallback(
             path = "/luna/pc/track_v2",
             query = mapOf("track_id" to trackId),
-        ) ?: run {
-            currentCoroutineContext().ensureActive()
-            requestLuna(
-                path = "/luna/pc/track_v2",
-                query = mapOf("track_id" to trackId),
-                hostOverride = FALLBACK_API_HOST,
-            )
+        ).body
+        if (pcRaw != null) {
+            extractDirectStream(pcRaw, preferLossless, expectedDurationSec)?.let { return@withContext it }
         }
-
-        if (raw != null) {
-            extractDirectStream(raw, preferLossless, expectedDurationSec)?.let { return@withContext it }
-        }
-        // The signed PC endpoint is gated for anonymous clients. The public H5
-        // endpoint still returns a playable track for some catalogue entries;
-        // only accept it when it is a full, unencrypted stream.
         currentCoroutineContext().ensureActive()
-        val h5Raw = requestLuna(
+        val h5SeoRaw = lunaWithFallback(
             path = "/luna/h5/seo_track",
-            query = mapOf("track_id" to trackId, "device_platform" to "web"),
+            query = h5Query,
             cookieOverride = "",
-        ) ?: run {
-            currentCoroutineContext().ensureActive()
-            requestLuna(
-                path = "/luna/h5/seo_track",
-                query = mapOf("track_id" to trackId, "device_platform" to "web"),
-                hostOverride = FALLBACK_API_HOST,
-                cookieOverride = "",
+            userAgent = WEB_UA,
+        ).body
+        h5SeoRaw?.let { extractDirectStream(it, preferLossless, expectedDurationSec) }
+            ?.takeIf { !it.isPreview }
+    }
+
+    /*
+     * --- QR login ---
+     * Flow adapted from MeloX-Android's QishuiApiClient and the
+     * guowenye/qishui-api protocol notes:
+     * - `GET /passport/web/get_qrcode/` with a pinned iid and is_new_login=1
+     *   returns token + official qrcode_index_url (encoded verbatim)
+     * - `POST /passport/web/check_qrconnect/` with the same iid and
+     *   is_frontier=true; the response can carry the login cookie together
+     *   with error_code=7, so a newly issued session cookie wins
+     * - after confirmation follow trusted qishui.com/douyin.com callbacks,
+     *   verify with `/luna/pc/me`, then persist via SodaMusicStore.saveCookie
+     */
+    suspend fun createQrLogin(): SodaQrCreateResult = withContext(Dispatchers.IO) {
+        val iid = SodaMusicStore.installId()
+        val url = buildSodaQrCreateUrl(iid)
+        val response = passportRequest(url, emptyMap())
+        val jar = sodaAbsorbCookies(emptyMap(), response.setCookies, System.currentTimeMillis())
+        val parsed = parseSodaQrCreateResponse(response.body)
+        if (!parsed.ok) {
+            val message = parsed.errorMessage.ifBlank {
+                if (response.httpCode !in 200..299) "汽水音乐登录请求失败：HTTP ${response.httpCode}"
+                else "汽水音乐未返回有效的登录二维码"
+            }
+            return@withContext SodaQrCreateResult(error = message)
+        }
+        SodaQrCreateResult(
+            handle = SodaQrLoginHandle(
+                token = parsed.token,
+                scanContent = parsed.scanContent,
+                iid = iid,
+                cookies = jar,
+                initialCookies = jar,
+                expiresAtSec = parsed.expireAtSec,
+            ),
+        )
+    }
+
+    /**
+     * Polls once for a QR login. On confirmation the callback chain is
+     * followed (using the isolated jar), `/luna/pc/me` verifies the session,
+     * and the cookie is saved to [SodaMusicStore]. The returned [SodaQrPollResult.cookies]
+     * must be passed back into the next poll (use `handle.copy(cookies = …)`).
+     */
+    suspend fun pollQrLogin(handle: SodaQrLoginHandle): SodaQrPollResult = withContext(Dispatchers.IO) {
+        var cookies = handle.cookies
+        val pollUrl = buildSodaQrPollUrl(handle.iid)
+        val form = buildSodaQrPollForm(handle.token)
+        val response = passportRequest(pollUrl, cookies, form)
+        cookies = sodaAbsorbCookies(cookies, response.setCookies, System.currentTimeMillis())
+        var decision = classifySodaQrPoll(
+            body = response.body,
+            cookies = cookies,
+            initialCookies = handle.initialCookies,
+            redirected = response.redirected,
+            location = response.location,
+            httpCode = response.httpCode,
+        )
+        if (decision.status == SodaQrStatus.CONFIRMED) {
+            var location = response.location ?: decision.redirectUrl
+            var currentBase = pollUrl
+            var hops = 0
+            while (sodaSessionCredential(cookies, handle.initialCookies) == null &&
+                !location.isNullOrBlank() && hops < 6
+            ) {
+                val next = resolveSodaCallbackUrl(currentBase, location)
+                    ?: return@withContext SodaQrPollResult(
+                        status = SodaQrStatus.ERROR,
+                        cookies = cookies,
+                        message = "汽水音乐返回了无效的登录回调",
+                    )
+                val callback = passportRequest(next, cookies, callback = true)
+                cookies = sodaAbsorbCookies(cookies, callback.setCookies, System.currentTimeMillis())
+                currentBase = next
+                location = callback.location
+                hops++
+            }
+            val header = sodaCookieHeader(cookies)
+            val hasSession = sodaSessionCredential(cookies, handle.initialCookies) != null ||
+                sodaHasSessionCookie(header)
+            if (!hasSession) {
+                return@withContext SodaQrPollResult(
+                    status = SodaQrStatus.VERIFICATION_FAILED,
+                    cookies = cookies,
+                    message = "扫码已确认，但未拿到有效的登录 Cookie，请刷新二维码重试",
+                )
+            }
+            val session = verifySession(header)
+                ?: return@withContext SodaQrPollResult(
+                    status = SodaQrStatus.VERIFICATION_FAILED,
+                    cookies = cookies,
+                    message = "扫码成功但汽水音乐账号校验失败，请刷新二维码重试",
+                )
+            SodaMusicStore.saveCookie(header)
+            return@withContext SodaQrPollResult(
+                status = SodaQrStatus.CONFIRMED,
+                cookies = cookies,
+                session = session,
+                message = "汽水音乐登录成功" + session.nickname.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty(),
             )
         }
-        h5Raw?.let { extractDirectStream(it, preferLossless, expectedDurationSec) }
-            ?.takeIf { !it.isPreview }
+        SodaQrPollResult(
+            status = decision.status,
+            cookies = cookies,
+            message = decision.message,
+        )
+    }
+
+    private data class PassportHttpResponse(
+        val httpCode: Int,
+        val body: String,
+        val location: String?,
+        val setCookies: List<String>,
+    ) {
+        val redirected: Boolean get() = httpCode in 300..399
+    }
+
+    private fun passportRequest(
+        url: String,
+        cookies: Map<String, String>,
+        form: Map<String, String>? = null,
+        callback: Boolean = false,
+    ): PassportHttpResponse {
+        val builder = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("User-Agent", WEB_UA)
+        if (cookies.isNotEmpty()) builder.header("Cookie", sodaCookieHeader(cookies))
+        if (form != null) {
+            val body = FormBody.Builder().apply {
+                form.forEach { (key, value) -> add(key, value) }
+            }.build()
+            builder.post(body)
+        }
+        return try {
+            passportClient.newCall(builder.build()).execute().use { response ->
+                val text = if (callback) "" else response.body.string()
+                PassportHttpResponse(
+                    httpCode = response.code,
+                    body = text,
+                    location = response.header("Location"),
+                    setCookies = response.headers("Set-Cookie"),
+                )
+            }
+        } catch (e: Exception) {
+            PassportHttpResponse(0, "", null, emptyList())
+        }
     }
 
     /**
@@ -389,7 +816,7 @@ object SodaMusicClient {
     }
 
     /** Reads the current account's commerce entitlements (membership, free-listening reward, activity VIP). */
-    private suspend fun fetchCommerceInfo(cookie: String): JSONObject? {
+    private suspend fun fetchCommerceInfoRaw(cookie: String): String? {
         val payload = JSONObject().put(
             "includes",
             org.json.JSONArray(
@@ -402,46 +829,28 @@ object SodaMusicClient {
                 ),
             ),
         ).toString()
-        val raw = requestLuna(
+        val raw = lunaWithFallback(
             path = "/luna/pc/commerce/v2/commerce_info",
-            query = mapOf("aid" to "386088"),
+            query = mapOf("aid" to SODA_AID),
             jsonBody = payload,
             cookieOverride = cookie,
             userAgent = PC_UA,
-        ) ?: run {
-            currentCoroutineContext().ensureActive()
-            requestLuna(
-                path = "/luna/pc/commerce/v2/commerce_info",
-                query = mapOf("aid" to "386088"),
-                jsonBody = payload,
-                hostOverride = FALLBACK_API_HOST,
-                cookieOverride = cookie,
-                userAgent = PC_UA,
-            )
-        }
-        val root = raw?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return null
-        val code = when {
-            root.has("status_code") -> root.optInt("status_code", 0)
-            root.has("error_code") -> root.optInt("error_code", 0)
-            else -> root.optJSONObject("status_info")?.optInt("code", 0) ?: 0
-        }
-        if (code != 0) return null
-        return root.optJSONObject("data") ?: root
+        ).body ?: return null
+        val root = parseSodaJsonObject(raw) ?: return null
+        if (parseSodaApiError(root) != null) return null
+        return raw
     }
 
-    private fun normalizeEpochMs(raw: Long): Long =
-        if (raw > 0L && raw < 10_000_000_000L) raw * 1000L else raw
-
     /**
-     * Daily entitlement check + best-effort activity VIP claim.
+     * Daily entitlement check.
      *
      * Soda's phone-only "watch an ad for VIP listening time" reward is issued
      * by the Pangle ad SDK and cannot be obtained through a pure HTTP call.
-     * The only claim-like public endpoint is the activity free-VIP endpoint;
-     * it is attempted only for a verified session and is considered successful
-     * only when the account state confirms it (or the endpoint explicitly
-     * acknowledges the application). Failures are deliberately not recorded
-     * as today's completed check-in.
+     * This deliberately no longer POSTs `/luna/commerce/v2/apply_free_vip`:
+     * it only verifies real membership / free-listening entitlements (including
+     * their expiry) and tells the user to finish the ad task inside the Soda
+     * app when none is active. Only an active entitlement is recorded as
+     * today's check-in.
      */
     suspend fun dailyCheckIn(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val today = ZonedDateTime.now(BEIJING_ZONE).format(DAY_FMT)
@@ -451,147 +860,18 @@ object SodaMusicClient {
         }
         val session = verifySession(cfg.cookie)
             ?: return@withContext false to "汽水音乐登录已失效，请重新登录"
-
-        val commerce = fetchCommerceInfo(cfg.cookie)
-            ?: return@withContext false to "汽水音乐权益查询失败（网络或接口错误），未尝试领取"
-        val activity = commerce?.optJSONObject("activity_free_vip")
-        val latestApply = activity?.optString("latest_apply_date").orEmpty()
-        val already = latestApply == today
-        val membership = commerce?.optJSONObject("membership")
-        val membershipType = membership?.optString("membership_type").orEmpty().lowercase(Locale.ROOT)
-        val membershipExpire = membership?.optLong("expire_time", 0L) ?: 0L
-        val memberActive = membership?.optBoolean("is_membership", false) == true &&
-            membershipType in setOf("svip", "vip", "free_vip") &&
-            membershipExpire >= 0L &&
-            (membershipExpire == 0L || normalizeEpochMs(membershipExpire) > System.currentTimeMillis())
-        val commerceHasMembership = commerce?.has("membership") == true
-        val playExpire = commerce?.optJSONObject("play_entitlements")
-            ?.optLong("expire_at", 0L) ?: 0L
-        val freeExpire = normalizeEpochMs(playExpire)
-        if (already) {
-            val msg = "今日活动VIP已领取"
-            SodaMusicStore.recordCheckIn(today, msg, session.nickname)
-            return@withContext true to msg
+        val raw = fetchCommerceInfoRaw(cfg.cookie)
+            ?: return@withContext false to "汽水音乐权益查询失败（网络或接口错误）"
+        val entitlement = evaluateSodaEntitlement(
+            commerceBody = raw,
+            sessionIsVip = session.isVip,
+            today = today,
+            nowMs = System.currentTimeMillis(),
+        ) ?: return@withContext false to "汽水音乐权益查询失败（响应解析失败）"
+        if (entitlement.active) {
+            SodaMusicStore.recordCheckIn(today, entitlement.message, session.nickname)
         }
-        if (if (commerceHasMembership) memberActive else session.isVip) {
-            val msg = "汽水音乐会员有效"
-            SodaMusicStore.recordCheckIn(today, msg, session.nickname)
-            return@withContext true to msg
-        }
-        if (freeExpire > System.currentTimeMillis()) {
-            val until = java.time.Instant.ofEpochMilli(freeExpire)
-                .atZone(BEIJING_ZONE)
-                .format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
-            val msg = "今日畅听权益有效至 $until"
-            SodaMusicStore.recordCheckIn(today, msg, session.nickname)
-            return@withContext true to msg
-        }
-
-        // Best-effort activity free VIP. If the activity is not available the
-        // endpoint answers with a business error and we report it honestly.
-        val applyRaw = requestLuna(
-            path = "/luna/commerce/v2/apply_free_vip",
-            query = mapOf("aid" to "386088"),
-            jsonBody = "{}",
-            cookieOverride = cfg.cookie,
-            userAgent = PC_UA,
-        )
-        val applyRoot = applyRaw?.let { runCatching { JSONObject(it) }.getOrNull() }
-        val applyCode = applyRoot?.optInt(
-            "status_code",
-            applyRoot.optInt("error_code", -1),
-        ) ?: -1
-        val applyMsg = applyRoot?.optString("toast").orEmpty()
-        if (applyCode == 0) {
-            // The envelope succeeding is not proof that the benefit landed.
-            // Re-read account state before marking today's check-in complete.
-            val after = fetchCommerceInfo(cfg.cookie)
-            val afterActivity = after?.optJSONObject("activity_free_vip")
-            val afterApply = afterActivity?.optString("latest_apply_date").orEmpty()
-            val afterExpire = normalizeEpochMs(
-                after?.optJSONObject("play_entitlements")?.optLong("expire_at", 0L) ?: 0L,
-            )
-            return@withContext if (afterApply == today || afterExpire > System.currentTimeMillis()) {
-                val okMsg = "今日活动VIP领取成功${if (applyMsg.isNotBlank()) " · $applyMsg" else ""}"
-                SodaMusicStore.recordCheckIn(today, okMsg, session.nickname)
-                true to okMsg
-            } else {
-                false to "活动VIP请求已提交，但权益尚未确认，请稍后重试"
-            }
-        }
-        val msg = when {
-            applyCode == 1000016 || applyCode == 1000003 -> "汽水音乐登录已失效，请重新登录"
-            applyCode == 7 || applyCode == 2046 || applyCode == 2156 ->
-                "汽水音乐风控/限流（$applyCode），请稍后重试"
-            else -> "暂无可领取活动VIP（${applyMsg.ifBlank { "status=$applyCode" }}）"
-        }
-        false to msg
-    }
-
-    private fun parseSearchTracks(body: String): List<SodaTrack> {
-        val root = runCatching { JSONObject(body) }.getOrNull() ?: return emptyList()
-        val groups = root.optJSONArray("result_groups") ?: return emptyList()
-        val out = LinkedHashMap<String, SodaTrack>()
-        for (gIdx in 0 until groups.length()) {
-            val group = groups.optJSONObject(gIdx) ?: continue
-            val data = group.optJSONArray("data") ?: continue
-            for (i in 0 until data.length()) {
-                data.optJSONObject(i)?.let(::parseTrackEntity)?.let { t ->
-                    out.putIfAbsent(t.id, t)
-                }
-            }
-        }
-        return out.values.toList()
-    }
-
-    private fun parseTrackEntity(raw: JSONObject): SodaTrack? {
-        val entity = raw.optJSONObject("entity")?.optJSONObject("track")
-            ?: raw.optJSONObject("entity")?.optJSONObject("track_wrapper")?.optJSONObject("track")
-            ?: raw.optJSONObject("track")
-            ?: raw
-        val id = entity.optString("id").ifBlank { entity.optString("track_id") }.trim()
-        val title = entity.optString("name").ifBlank { entity.optString("title") }.trim()
-        if (id.isBlank() || title.isBlank()) return null
-
-        val artistsArr = entity.optJSONArray("artists")
-        val artist = buildList {
-            if (artistsArr != null) {
-                for (i in 0 until artistsArr.length()) {
-                    artistsArr.optJSONObject(i)?.optString("name")?.takeIf { it.isNotBlank() }?.let(::add)
-                }
-            }
-        }.joinToString(" / ").ifBlank { "未知歌手" }
-
-        val albumObj = entity.optJSONObject("album")
-        val albumName = albumObj?.optString("name")?.takeIf { it.isNotBlank() }
-        val cover = resolveLunaCover(albumObj?.opt("url_cover") ?: entity.opt("url_cover"))
-        val durationMs = entity.optLong("duration", 0L)
-
-        return SodaTrack(
-            id = id,
-            title = title,
-            artist = artist,
-            album = albumName,
-            durationMs = durationMs,
-            coverUrl = cover,
-        )
-    }
-
-    /** Resolves ByteDance Luna CDN cover descriptors (`urls[0] + uri + ~c5_400x400.jpg`). */
-    private fun resolveLunaCover(raw: Any?): String? {
-        if (raw is String && raw.startsWith("http")) return raw
-        val obj = raw as? JSONObject ?: return null
-        val urls = obj.optJSONArray("urls") ?: return null
-        var base = (0 until urls.length()).mapNotNull { urls.optString(it).takeIf { u -> u.startsWith("http") } }
-            .firstOrNull() ?: return null
-        val uri = obj.optString("uri")
-        if (uri.isNotBlank() && !base.contains(uri)) {
-            base += uri
-        }
-        if (!base.contains("~")) {
-            base += "~c5_400x400.jpg"
-        }
-        return base.replaceFirst("http://", "https://")
+        entitlement.active to entitlement.message
     }
 
     private fun extractDirectStream(

@@ -42,6 +42,69 @@ object DiagnosticReporting {
 
     fun isInitialized(): Boolean = initialized
 
+    /**
+     * The mechanism types on a Sentry event, or an empty list when the SDK
+     * version in use exposes none.
+     */
+    private fun io.sentry.SentryEvent.mechanismTypes(): List<String?> =
+        runCatching { exceptions.orEmpty().map { it.mechanism?.type } }.getOrDefault(emptyList())
+
+    /**
+     * Whether a Sentry event is the SDK's own report of a failed outbound HTTP
+     * call rather than an app failure.
+     *
+     * Two independent signals are accepted so this keeps working across SDK
+     * versions: the exception type the OkHttp interceptor throws, and the
+     * mechanism type it stamps on the captured event. Both are checked over the
+     * whole cause chain because callers sometimes wrap the transport exception.
+     *
+     * Kept free of Sentry types so it can be unit tested on the JVM.
+     */
+    internal fun isTransportNoiseEvent(
+        throwable: Throwable?,
+        mechanismTypes: Iterable<String?>,
+        transportExceptionClass: String = SENTRY_HTTP_CLIENT_EXCEPTION,
+    ): Boolean {
+        var current = throwable
+        var depth = 0
+        while (current != null && depth < 8) {
+            if (current.javaClass.name == transportExceptionClass) return true
+            val next = current.cause
+            if (next === current) break
+            current = next
+            depth++
+        }
+        return mechanismTypes.any { it == MECHANISM_OKHTTP_INTERCEPTOR || it == MECHANISM_OKHTTP_EVENT_LISTENER }
+    }
+
+    /**
+     * Whether enabling diagnostics needs a second confirmation: collecting
+     * crash data is opt-in, so turning it on from the off position always asks
+     * first. Turning it off never does.
+     */
+    fun requiresConfirmation(currentlyEnabled: Boolean, requestedEnabled: Boolean): Boolean =
+        requestedEnabled && !currentlyEnabled
+
+    /**
+     * The switch value after a toggle request. Null means "leave it unchanged"
+     * — either nothing was requested, or enabling is still waiting for the
+     * confirmation dialog (including when the user cancels it).
+     */
+    fun nextCrashReportingValue(
+        currentlyEnabled: Boolean,
+        requestedEnabled: Boolean,
+        confirmed: Boolean = false,
+    ): Boolean? = when {
+        requestedEnabled == currentlyEnabled -> null
+        !requestedEnabled -> false
+        confirmed -> true
+        else -> null
+    }
+
+    private const val SENTRY_HTTP_CLIENT_EXCEPTION = "io.sentry.exception.SentryHttpClientException"
+    private const val MECHANISM_OKHTTP_INTERCEPTOR = "SentryOkHttpInterceptor"
+    private const val MECHANISM_OKHTTP_EVENT_LISTENER = "SentryOkHttpEventListener"
+
     @Synchronized
     fun sync(context: Context) {
         val app = context.applicationContext
@@ -67,10 +130,19 @@ object DiagnosticReporting {
                         // Do not attach request URLs, user identifiers or
                         // breadcrumbs that could contain track/account data.
                         options.beforeSend = SentryOptions.BeforeSendCallback { event, _ ->
-                            event.request = null
-                            event.user = null
-                            event.breadcrumbs = emptyList()
-                            event
+                            // The Sentry Android SDK's OkHttp integration reports
+                            // every failed third-party request (a 530/567/500
+                            // from a music source, for example) as an event.
+                            // Those are HTTP responses, not app defects; they
+                            // would otherwise be the noisiest issue in Sentry.
+                            if (isTransportNoiseEvent(event.throwable, event.mechanismTypes())) {
+                                null
+                            } else {
+                                event.request = null
+                                event.user = null
+                                event.breadcrumbs = emptyList()
+                                event
+                            }
                         }
                     }
                 }.onSuccess { initialized = true }

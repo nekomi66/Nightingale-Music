@@ -2,14 +2,27 @@
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
     <!--
-      Kugou's login_by_token endpoint is served over HTTP by upstream
-      (develop202/kgcheckin uses the same endpoint). Keep this exception
-      for the domestic media CDNs that still hand out HTTP-only audio URLs.
-      Their HTTPS endpoints either do not exist or fail certificate validation
-      (for example Kugou's fs.youthandroid2.kugou.com). Other hosts stay HTTPS.
+      Kugou exceptions are deliberately host-exact, not the whole *.kugou.com
+      tree: gateway.kugou.com, login-user.kugou.com and kugouvip.kugou.com
+      carry tokens/signatures over TLS and must not be downgraded to cleartext.
+      - login.user.kugou.com: Kugou's /v4/login_by_token refresh is HTTP-only
+        upstream (develop202/kgcheckin uses the same endpoint).
+      - fs.youthandroid*.kugou.com: concept-edition media CDNs that still hand
+        out HTTP-only audio URLs; their HTTPS certificates do not match the
+        hostnames (fs.youthandroid2 is default.chinanetcenter.com).
+      Add new CDN hosts explicitly after confirming they are HTTP-only.
     -->
     <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="true">kugou.com</domain>
+        <domain includeSubdomains="false">login.user.kugou.com</domain>
+        <domain includeSubdomains="false">fs.youthandroid.kugou.com</domain>
+        <domain includeSubdomains="false">fs.youthandroid2.kugou.com</domain>
+    </domain-config>
+    <!--
+      Other domestic media CDNs that still hand out HTTP-only URLs. These
+      remain broad for now because their CDN hosts rotate by subdomain; the
+      Kugou audit only narrowed the Kugou entry.
+    -->
+    <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="true">bilivideo.com</domain>
         <domain includeSubdomains="true">bilivideo.cn</domain>
         <domain includeSubdomains="true">qishui.com</domain>

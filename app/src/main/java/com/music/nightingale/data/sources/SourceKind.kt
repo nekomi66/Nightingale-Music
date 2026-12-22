@@ -169,10 +169,10 @@ enum class SourceKind(
 
     QISHUI(
         label = "汽水音乐",
-        detail = "汽水音乐（Soda Music / Luna）曲库搜索、推荐流与每日自动打卡。",
-        labels = listOf("推荐流", "FLAC/AAC", "自动打卡"),
+        detail = "汽水音乐（Soda Music / Luna）搜索、推荐流与扫码登录个人歌单；公开播放通常为 AAC/M4A，按实际返回识别试听。",
+        labels = listOf("扫码登录", "个人歌单", "AAC/M4A"),
         needsServer = false,
-        canServeLossless = true,
+        canServeLossless = false,
         worthPrefetching = true,
         rank = 2,
     ),

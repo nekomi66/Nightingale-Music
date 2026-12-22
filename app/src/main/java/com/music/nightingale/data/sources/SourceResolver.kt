@@ -101,14 +101,57 @@ object SourceResolver {
         else -> StreamRequest.Capped(quality.maxKbps)
     }
 
+    /** Result of a playback resolve, keeping the last actionable failure reason. */
+    sealed interface ResolveOutcome {
+        data class Success(val stream: SourceStream) : ResolveOutcome
+        data class Failure(val reason: String) : ResolveOutcome
+    }
+
+    /**
+     * The last failure and miss observed while resolving one track.
+     *
+     * Written from the racing child coroutines, so the fields are volatile;
+     * each resolve call owns its own instance, so concurrent resolves cannot
+     * overwrite each other's reason. Failures (a source throwing, or returning
+     * only a preview) win over a plain miss when both happened.
+     */
+    internal class ResolutionTrace {
+        @Volatile
+        private var lastFailure: String? = null
+
+        @Volatile
+        private var lastMiss: String? = null
+
+        fun failure(message: String) {
+            lastFailure = message
+        }
+
+        fun miss(message: String) {
+            lastMiss = message
+        }
+
+        fun reason(): String = lastFailure ?: lastMiss ?: "no enabled source answered"
+    }
+
     /**
      * @param uri a `nightingale://source?...` URI as built by [SourceRegistry.trackUri].
      * @return the stream, or null when nothing enabled could serve the track.
      */
-    suspend fun resolve(uri: Uri, excludeConfigIds: Set<String> = emptySet()): SourceStream? {
-        val configId = uri.getQueryParameter("s") ?: return null
-        val trackId = uri.getQueryParameter("t") ?: return null
-        return resolve(
+    suspend fun resolve(uri: Uri, excludeConfigIds: Set<String> = emptySet()): SourceStream? =
+        resolveOutcome(uri, excludeConfigIds).streamOrNull()
+
+    /**
+     * [resolve] that keeps the last actionable failure reason instead of
+     * collapsing every miss into null. Playback uses this so the player's
+     * error and log say *why* nothing served the track — a 403, a timeout, a
+     * preview-only answer, or a source that is simply not enabled.
+     */
+    suspend fun resolveOutcome(uri: Uri, excludeConfigIds: Set<String> = emptySet()): ResolveOutcome {
+        val configId = uri.getQueryParameter("s")
+            ?: return ResolveOutcome.Failure("invalid source URI: missing source id (s)")
+        val trackId = uri.getQueryParameter("t")
+            ?: return ResolveOutcome.Failure("invalid source URI: missing track id (t)")
+        return resolveOutcome(
             configId = configId,
             trackId = trackId,
             target = targetIn(uri),
@@ -116,6 +159,8 @@ object SourceResolver {
             excludeConfigIds = excludeConfigIds,
         )
     }
+
+    private fun ResolveOutcome.streamOrNull(): SourceStream? = (this as? ResolveOutcome.Success)?.stream
 
     /**
      * `&mix=` on an addon row's playback URI: which mix the row itself was,
@@ -215,23 +260,63 @@ object SourceResolver {
         target: TrackMatcher.Target,
         pickedMix: String? = null,
         excludeConfigIds: Set<String> = emptySet(),
-    ): SourceStream? = coroutineScope {
-        val request = requestForNow()
-        val active = SourceRegistry.activeForPlayback()
+    ): SourceStream? = resolveOutcome(
+        configId = configId,
+        trackId = trackId,
+        target = target,
+        pickedMix = pickedMix,
+        excludeConfigIds = excludeConfigIds,
+    ).streamOrNull()
+
+    suspend fun resolveOutcome(
+        configId: String,
+        trackId: String,
+        target: TrackMatcher.Target,
+        pickedMix: String? = null,
+        excludeConfigIds: Set<String> = emptySet(),
+    ): ResolveOutcome = resolveOutcome(
+        active = SourceRegistry.activeForPlayback(),
+        configId = configId,
+        trackId = trackId,
+        target = target,
+        request = requestForNow(),
+        pickedMix = pickedMix,
+        excludeConfigIds = excludeConfigIds,
+    )
+
+    /**
+     * Testable core: [active] and [request] are injected so a resolve can run
+     * against fake sources without touching [SourceRegistry] or the settings,
+     * and so the public path and the tests share the same failure-reason logic.
+     */
+    internal suspend fun resolveOutcome(
+        active: List<MusicSource>,
+        configId: String,
+        trackId: String,
+        target: TrackMatcher.Target,
+        request: StreamRequest,
+        pickedMix: String? = null,
+        excludeConfigIds: Set<String> = emptySet(),
+    ): ResolveOutcome = coroutineScope {
+        val trace = ResolutionTrace()
         val pinned = active.firstOrNull { it.configId == configId && it.configId !in excludeConfigIds }
 
         // A row picked manually from a third-party Addon honours that exact
         // addon/mix and never falls through to a sibling mix or another source.
         if (pickedMix != null) {
-            if (pinned !is AddonSource) return@coroutineScope null
+            if (pinned !is AddonSource) {
+                trace.failure("picked source '$configId' is not an enabled addon")
+                return@coroutineScope ResolveOutcome.Failure(trace.reason())
+            }
             val addon = pinned
-            val direct = attempt(addon) {
+            val direct = attempt(addon, trace) {
                 addon.stream(trackId, request, stereoOnly = pickedMix == MIX_STEREO)
             }?.copy(sourceConfigId = addon.configId)
-            if (direct == null || direct.isPreview || isDirectTrial(addon, direct, target)) {
-                return@coroutineScope null
+            if (direct == null) return@coroutineScope ResolveOutcome.Failure(trace.reason())
+            if (direct.isPreview || isDirectTrial(addon, direct, target, trace)) {
+                return@coroutineScope ResolveOutcome.Failure(trace.reason())
             }
-            return@coroutineScope direct
+            return@coroutineScope ResolveOutcome.Success(direct)
         }
 
         // Cross-platform parallel race: query the pinned source by its direct trackId AND
@@ -248,7 +333,11 @@ object SourceResolver {
             emptyList()
         }
 
-        if (pinned == null && peers.isEmpty()) return@coroutineScope null
+        if (pinned == null) trace.miss("pinned source '$configId' is not enabled")
+        if (pinned == null && peers.isEmpty()) {
+            if (target.title.isBlank()) trace.miss("no enabled source can be matched without a title")
+            return@coroutineScope ResolveOutcome.Failure(trace.reason())
+        }
 
         val preferAtmos = atmosWanted()
         val rankByConfig = active.withIndex().associate { (i, s) -> s.configId to i }
@@ -258,9 +347,10 @@ object SourceResolver {
         val running = mutableListOf<Deferred<Pair<MusicSource, SourceStream?>>>()
         if (pinned != null) {
             val pinnedTask = async {
-                val raw = attempt(pinned) { pinned.stream(trackId, request) }
+                val raw = attempt(pinned, trace) { pinned.stream(trackId, request) }
                     ?.copy(sourceConfigId = pinned.configId)
-                val verified = raw?.takeUnless { isDirectTrial(pinned, it, target) }
+                if (raw == null) trace.miss("${pinned.displayName} returned no stream")
+                val verified = raw?.takeUnless { isDirectTrial(pinned, it, target, trace) }
                 pinned to verified
             }
             running += pinnedTask
@@ -281,7 +371,7 @@ object SourceResolver {
                     "resolved '${target.title}': ${pinned.displayName} (${direct.format.summary}, pinned)" +
                         " without cross-source race",
                 )
-                return@coroutineScope direct
+                return@coroutineScope ResolveOutcome.Success(direct)
             }
         }
         for (peer in peers) {
@@ -295,16 +385,16 @@ object SourceResolver {
                     requireSharedArtist = false,
                     driftSec = driftSec,
                     checkFileLength = true,
+                    trace = trace,
                 )
-                val verified = stream?.takeUnless {
-                    StreamTrialGuard.isLikelyTrial(
-                        isPreview = it.isPreview,
-                        actualDurationSec = it.durationSec,
+                val trial = stream != null && StreamTrialGuard.isLikelyTrial(
+                        isPreview = stream.isPreview,
+                        actualDurationSec = stream.durationSec,
                         expectedDurationSec = target.durationSec,
-                        format = it.format,
+                        format = stream.format,
                     )
-                }
-                peer to verified
+                if (trial) trace.failure("${peer.displayName} returned a preview or short stream")
+                peer to stream?.takeUnless { trial }
             }
         }
 
@@ -377,13 +467,14 @@ object SourceResolver {
             running.forEach { it.cancel() }
         }
 
-        val (winner, chosen) = best ?: return@coroutineScope null
+        val (winner, chosen) = best
+            ?: return@coroutineScope ResolveOutcome.Failure(trace.reason())
         TrackLog.d(
             TAG,
             "resolved '${target.title}': ${winner.displayName} (${chosen.format.summary}, score=$bestScore)" +
                 if (winner.configId != configId) " [auto-switched from $configId]" else "",
         )
-        chosen
+        ResolveOutcome.Success(chosen)
     }
 
     /** Verifies a direct pinned stream via metadata + byte-size length probe to catch 33s VIP previews. */
@@ -391,6 +482,7 @@ object SourceResolver {
         source: MusicSource,
         stream: SourceStream,
         target: TrackMatcher.Target,
+        trace: ResolutionTrace? = null,
     ): Boolean {
         val expectedSec = target.durationSec
         if (StreamTrialGuard.isLikelyTrial(
@@ -405,6 +497,7 @@ object SourceResolver {
                 "${source.displayName} rejected direct preview/short stream for '${target.title}' " +
                     "(actual=${stream.durationSec ?: "?"}s, expected=${expectedSec ?: "?"}s)",
             )
+            trace?.failure("${source.displayName} returned a preview or short stream")
             return true
         }
         if (expectedSec != null && expectedSec >= 75 && !StreamContainer.isManifest(stream.url)) {
@@ -424,6 +517,7 @@ object SourceResolver {
                         "${source.displayName} direct stream for '${target.title}' is only ${bytes / 1024}kB " +
                             "(${stream.format.summary}) for ${expectedSec}s — rejected as trial",
                     )
+                    trace?.failure("${source.displayName} served a preview or cut-off file")
                     return true
                 }
             }
@@ -574,20 +668,29 @@ object SourceResolver {
      * [substituteForYouTube] this starts with metadata rather than an existing
      * YouTube video id, so it first finds the matching YouTube Music row.
      */
-    suspend fun youtubeFallback(target: TrackMatcher.Target): SourceStream? {
-        if (target.title.isBlank() || target.isVideo) return null
+    suspend fun youtubeFallback(target: TrackMatcher.Target): SourceStream? =
+        youtubeFallbackOutcome(target).streamOrNull()
+
+    /** [youtubeFallback] that keeps why it failed, for playback's error and log. */
+    suspend fun youtubeFallbackOutcome(target: TrackMatcher.Target): ResolveOutcome {
+        if (target.title.isBlank() || target.isVideo) {
+            return ResolveOutcome.Failure("YouTube fallback requires a titled, non-video track")
+        }
         val youtube = SourceRegistry.activeForPlayback()
             .firstOrNull { it.kind == SourceKind.YOUTUBE }
-            ?: return null
-        return matchAndStream(
+            ?: return ResolveOutcome.Failure("YouTube source is not enabled")
+        val trace = ResolutionTrace()
+        val stream = matchAndStream(
             source = youtube,
             target = target,
             request = StreamRequest.Best,
             strictLength = target.durationSec != null,
             requireSharedArtist = true,
-        )?.also {
-            TrackLog.d(TAG, "YouTube fallback matched '${target.title}' after its higher-quality source failed")
-        }
+            trace = trace,
+        )
+        if (stream == null) return ResolveOutcome.Failure(trace.reason())
+        TrackLog.d(TAG, "YouTube fallback matched '${target.title}' after its higher-quality source failed")
+        return ResolveOutcome.Success(stream)
     }
 
     /**
@@ -1294,10 +1397,11 @@ object SourceResolver {
         driftSec: Int = UPGRADE_DRIFT_SEC,
         lengthLater: (suspend () -> Int?)? = null,
         checkFileLength: Boolean = false,
+        trace: ResolutionTrace? = null,
     ): SourceStream? {
         var matchOn = target
         for (query in TrackMatcher.queries(target)) {
-            val candidates = attempt(source) {
+            val candidates = attempt(source, trace) {
                 source.search(
                     query,
                     limit = MATCH_CANDIDATES,
@@ -1338,6 +1442,7 @@ object SourceResolver {
                         TAG,
                         "${source.displayName} returned conflicting albums for '${matchOn.title}'; refusing to guess",
                     )
+                    trace?.failure("${source.displayName} returned conflicting albums")
                     continue
                 }
                 TrackLog.d(
@@ -1383,8 +1488,10 @@ object SourceResolver {
                 // Only the patient lookups can afford to open more than one row.
                 compareRows = waitForAll,
                 checkFileLength = checkFileLength,
+                trace = trace,
             )
         }
+        trace?.miss("${source.displayName}: no playable match")
         return null
     }
 
@@ -1534,6 +1641,7 @@ object SourceResolver {
         sameLengthSec: Int = SAME_RECORDING_SEC,
         compareRows: Boolean = false,
         checkFileLength: Boolean = false,
+        trace: ResolutionTrace? = null,
     ): SourceStream? {
         val wantsLossless = request is StreamRequest.Lossless
         val ordered = preferred(matches, target, wantsLossless, sameLengthSec)
@@ -1546,7 +1654,7 @@ object SourceResolver {
                 if (best.format.isDolbyAtmos || match.sourceQuality != ModuleSource.LOSSLESS) break
             }
             val trackId = SourceRegistry.parseTrackKey(match.videoId)?.second ?: match.videoId
-            val opened = attempt(source) { source.stream(trackId, request) } ?: continue
+            val opened = attempt(source, trace) { source.stream(trackId, request) } ?: continue
             val expectedSec = target.durationSec ?: TrackMatcher.secondsOf(match.durationText)
             if (StreamTrialGuard.isLikelyTrial(
                     isPreview = opened.isPreview,
@@ -1560,13 +1668,14 @@ object SourceResolver {
                     "${source.displayName} returned preview/short stream for '${match.title}' " +
                         "(actual=${opened.durationSec ?: "?"}s, expected=${expectedSec ?: "?"}s); skipping",
                 )
+                trace?.failure("${source.displayName} only offered a preview or short stream")
                 continue
             }
             // Dropped outright, not kept as a floor: a clip is not a lesser
             // copy of the recording, it is not the recording.
             // Check before filling in the search row's claimed duration: the
             // row is exactly what a misleading preview row gets wrong.
-            if (checkFileLength && cutShort(source, match, opened, target)) continue
+            if (checkFileLength && cutShort(source, match, opened, target, trace)) continue
             // Prefer the actual duration reported by the stream endpoint when present; fall back
             // to the search row's runtime so downstream upgrade auditioning still has a length.
             val stream = opened.copy(
@@ -1622,6 +1731,7 @@ object SourceResolver {
         match: Song,
         stream: SourceStream,
         target: TrackMatcher.Target,
+        trace: ResolutionTrace? = null,
     ): Boolean {
         val expectedSec = target.durationSec ?: TrackMatcher.secondsOf(match.durationText) ?: return false
         if (StreamContainer.isManifest(stream.url)) return false
@@ -1639,6 +1749,7 @@ object SourceResolver {
             "${source.displayName} served ${bytes / 1024}kB of ${stream.format.summary} for " +
                 "'${match.title}', too little to hold ${expectedSec}s — a preview or a cut-off file; looking further",
         )
+        trace?.failure("${source.displayName} served a preview or cut-off file")
         return true
     }
 
@@ -1710,12 +1821,26 @@ object SourceResolver {
     private fun remainingMs(until: Long): Long =
         ((until - System.nanoTime()) / 1_000_000).coerceAtLeast(0)
 
-    private suspend fun <T> attempt(source: MusicSource, block: suspend () -> T): T? = try {
+    private suspend fun <T> attempt(
+        source: MusicSource,
+        trace: ResolutionTrace? = null,
+        block: suspend () -> T,
+    ): T? = try {
         block()
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        TrackLog.w(TAG, "${source.displayName} failed: ${e.javaClass.simpleName}: ${e.message}")
+        val message = buildString {
+            append(source.displayName)
+            append(" failed: ")
+            append(e.javaClass.simpleName)
+            e.message?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                append(": ")
+                append(it.take(160))
+            }
+        }
+        TrackLog.w(TAG, message)
+        trace?.failure(message)
         null
     }
 
@@ -1794,8 +1919,13 @@ object SourceResolver {
      */
     private const val PINNED_HEAD_START_MS = 900L
 
-    /** Maximum time to wait for ANY full-length source when the pinned source returns a VIP trial or fails. */
-    private const val RESOLVE_FIRST_STREAM_MS = 6_000L
+    /**
+     * Maximum time to wait for ANY full-length source when the pinned source
+     * returns a VIP trial or fails. Kept longer than [Http.apiClient]'s 7s
+     * call timeout so a domestic source whose single request is still waiting
+     * on that timeout is not cancelled here just before it could answer.
+     */
+    private const val RESOLVE_FIRST_STREAM_MS = 8_000L
 
     /** Hard ceiling for cross-platform quality racing once at least one valid full-length stream is in hand. */
     private const val RESOLVE_QUALITY_BUDGET_MS = 6_000L

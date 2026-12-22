@@ -160,6 +160,7 @@ import com.music.nightingale.data.NerdStats
 import com.music.nightingale.data.scrobbling.LastFM
 import com.music.nightingale.data.listentogether.ListenTogether
 import com.music.nightingale.data.settings.AppSettings
+import com.music.nightingale.data.DiagnosticReporting
 import com.music.nightingale.data.settings.OutputPcmMode
 import com.music.nightingale.data.settings.BitPerfectMode
 import com.music.nightingale.playback.AudioOutputStatus
@@ -368,6 +369,7 @@ fun SettingsScreen(
     var confirmImport by remember { mutableStateOf(false) }
     var confirmClearSongCache by remember { mutableStateOf(false) }
     var confirmDeleteAutomixModel by remember { mutableStateOf(false) }
+    var confirmCrashReporting by remember { mutableStateOf(false) }
     var showPerformanceWarning by remember { mutableStateOf(false) }
     var showPerformanceConfirmation by remember { mutableStateOf(false) }
     val backupScope = rememberCoroutineScope()
@@ -1926,10 +1928,22 @@ fun SettingsScreen(
                     trailing = {
                         IosSwitch(
                             checked = crashReporting,
-                            onCheckedChange = AppSettings::setCrashReportingEnabled,
+                            onCheckedChange = { enabled ->
+                                if (DiagnosticReporting.requiresConfirmation(crashReporting, enabled)) {
+                                    confirmCrashReporting = true
+                                } else {
+                                    AppSettings.setCrashReportingEnabled(enabled)
+                                }
+                            },
                         )
                     },
-                    onClick = { AppSettings.setCrashReportingEnabled(!crashReporting) },
+                    onClick = {
+                        if (DiagnosticReporting.requiresConfirmation(crashReporting, !crashReporting)) {
+                            confirmCrashReporting = true
+                        } else {
+                            AppSettings.setCrashReportingEnabled(!crashReporting)
+                        }
+                    },
                 )
             }
         }
@@ -2277,6 +2291,30 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { confirmImport = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
+
+    // Crash reporting is opt-in data collection: turning it on always asks
+    // first. Dismissing or cancelling leaves the switch off and Sentry
+    // uninitialized; turning it off never needs a confirmation.
+    if (confirmCrashReporting) {
+        AlertDialog(
+            onDismissRequest = { confirmCrashReporting = false },
+            title = { Text(stringResource(R.string.diagnostic_reporting_title)) },
+            text = { Text(stringResource(R.string.diagnostic_reporting_subtitle_on)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmCrashReporting = false
+                    AppSettings.setCrashReportingEnabled(true)
+                }) {
+                    Text(stringResource(R.string.enable))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmCrashReporting = false }) {
                     Text(stringResource(R.string.cancel))
                 }
             },

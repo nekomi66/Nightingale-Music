@@ -153,6 +153,38 @@ object StreamChoice {
     }
 
     /**
+     * Called when the bytes behind [mediaId] failed and playback is about to
+     * retry the same item.
+     *
+     * A source that supplied backup CDN URLs (Bilibili's `backupUrl`) gets the
+     * next one, and the choice is kept so the retry opens that line instead of
+     * the one that just failed. Once no backup is left the choice is released
+     * so the track can be resolved afresh.
+     *
+     * [mediaId] is always the key [remember] used — a source track's stable
+     * `configId:trackId` key, or a YouTube video id. Source-backed items carry
+     * no `v` query parameter, so the recovery path must not rely on [videoId]
+     * alone. The optional YouTube id is cleared too when it is a different key.
+     *
+     * @return the stream to try next, or null when the choice was forgotten.
+     */
+    fun failover(mediaId: String, youTubeVideoId: String? = null): SourceStream? {
+        val old = chosen[mediaId]
+        if (old != null && old.stream.fallbackUrls.isNotEmpty()) {
+            val fallbacks = old.stream.fallbackUrls
+            val next = old.stream.copy(
+                url = fallbacks.first(),
+                fallbackUrls = fallbacks.drop(1),
+            )
+            chosen[mediaId] = Choice(next, SystemClock.elapsedRealtime(), old.substituted)
+            return next
+        }
+        chosen.remove(mediaId)
+        if (youTubeVideoId != null && youTubeVideoId != mediaId) chosen.remove(youTubeVideoId)
+        return null
+    }
+
+    /**
      * Releases every choice [drop] says no longer stands — a lowered quality
      * ceiling, which an addon pinned under the old one must not outlive.
      *

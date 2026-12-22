@@ -1226,17 +1226,11 @@ class PlaybackService : MediaLibraryService() {
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
             val exoPlayer = player ?: return
-            val mediaId = exoPlayer.currentMediaItem?.mediaId
-            val configId = mediaId?.let { SourceRegistry.parseTrackKey(it)?.first }
-            val sourceKind = configId
-                ?.let { SourceRegistry.config(it)?.kind?.name }
-                ?: "youtube"
-            DiagnosticReporting.reportThrowable(
-                IllegalStateException("Playback failed: ${error.errorCodeName}"),
-                component = "playback",
-                operation = error.errorCodeName,
-                tags = mapOf("source_kind" to sourceKind),
-            )
+            // A stream read error is recoverable; [recoverFrom] logs it with
+            // its error code and retries. Only an exhausted recovery is worth
+            // a non-exception Sentry message, reported there. Wrapping every
+            // recoverable error in IllegalStateException turned normal retries
+            // into Sentry issues.
             recoverFrom(error, exoPlayer)
         }
 
@@ -1609,32 +1603,41 @@ class PlaybackService : MediaLibraryService() {
                 } else {
                     null
                 }
-                val stream = cachedChoice ?: runBlocking(about) {
-                    withTimeout(RESOLVE_TIMEOUT_MS) {
-                        if (directYouTube) {
-                            SourceResolver.youtubeFallback(SourceResolver.targetIn(dataSpec.uri))
-                        } else {
-                            SourceResolver.resolve(
-                                uri = dataSpec.uri,
-                                excludeConfigIds = StreamTrialGuard.blacklistedFor(fullMediaId),
-                            )
+                val stream: SourceStream = cachedChoice ?: run {
+                    val outcome = runBlocking(about) {
+                        withTimeout(RESOLVE_TIMEOUT_MS) {
+                            if (directYouTube) {
+                                SourceResolver.youtubeFallbackOutcome(SourceResolver.targetIn(dataSpec.uri))
+                            } else {
+                                SourceResolver.resolveOutcome(
+                                    uri = dataSpec.uri,
+                                    excludeConfigIds = StreamTrialGuard.blacklistedFor(fullMediaId),
+                                )
+                            }
                         }
                     }
-                }?.also { resolved ->
-                    if (!directYouTube && fullMediaId != null) {
-                        StreamChoice.remember(
-                            videoId = fullMediaId,
-                            stream = resolved,
-                            substituted = resolved.sourceConfigId != null && resolved.sourceConfigId != configId,
-                        )
+                    when (outcome) {
+                        is SourceResolver.ResolveOutcome.Success -> outcome.stream.also { resolved ->
+                            if (!directYouTube && fullMediaId != null) {
+                                StreamChoice.remember(
+                                    videoId = fullMediaId,
+                                    stream = resolved,
+                                    substituted = resolved.sourceConfigId != null && resolved.sourceConfigId != configId,
+                                )
+                            }
+                        }
+                        is SourceResolver.ResolveOutcome.Failure -> {
+                            val title = dataSpec.uri.getQueryParameter("n")
+                            val message = if (directYouTube) {
+                                "No YouTube audio fallback matched $title: ${outcome.reason}"
+                            } else {
+                                "No enabled source could serve $title: ${outcome.reason}"
+                            }
+                            TrackLog.w("夜莺音乐", message, about = fullMediaId)
+                            throw java.io.IOException(message)
+                        }
                     }
-                } ?: throw java.io.IOException(
-                    if (directYouTube) {
-                        "No YouTube audio fallback matched ${dataSpec.uri.getQueryParameter("n")}"
-                    } else {
-                        "No enabled source could serve ${dataSpec.uri.getQueryParameter("n")}"
-                    },
-                )
+                }
                 val sourceName = if (directYouTube) {
                     "YouTube"
                 } else {
@@ -4817,9 +4820,14 @@ class PlaybackService : MediaLibraryService() {
         val position = player.currentPosition.coerceAtLeast(0L)
         val attempts = recoveries.getOrDefault(mediaId, 0) + 1
         recoveries[mediaId] = attempts
+        val failedSource = when {
+            mediaId.startsWith("content://") || mediaId.startsWith("file://") -> "local"
+            else -> SourceRegistry.parseTrackKey(mediaId)?.first
+                ?.let { SourceRegistry.config(it)?.kind?.name } ?: "youtube"
+        }
         TrackLog.w(
             "夜莺音乐",
-            "playback failed for $mediaId at ${position}ms (${error.errorCodeName}), attempt $attempts",
+            "playback failed for $mediaId at ${position}ms (${error.errorCodeName}, source=$failedSource), attempt $attempts",
             error,
             about = mediaId,
         )
@@ -4899,6 +4907,18 @@ class PlaybackService : MediaLibraryService() {
         } else if (givingUp) {
             TrackLog.w("夜莺音乐", "$mediaId has failed $attempts times; leaving it alone", about = mediaId)
         }
+        if (givingUp) {
+            // A recoverable stream error is not an app crash, so nothing is
+            // reported while recovery is still retrying. Only an exhausted
+            // recovery becomes a (non-exception) message that names the error
+            // code and source kind.
+            DiagnosticReporting.reportMessage(
+                message = "Playback recovery exhausted: ${error.errorCodeName} after $attempts attempt(s)",
+                component = "playback",
+                operation = error.errorCodeName,
+                tags = mapOf("source_kind" to failedSource),
+            )
+        }
         // The upgraded rendition goes with the cache entry it lived in, so the
         // marker on the URI would otherwise point at nothing.
         QualityUpgrade.forget(mediaId)
@@ -4942,21 +4962,29 @@ class PlaybackService : MediaLibraryService() {
         // The same reasoning as [QualityUpgrade.refuseUpgrades] above, for the
         // substitution that happens *before* the first note rather than after.
         // Read before the forget below, which is what clears the evidence.
-        uri?.getQueryParameter("v")
-            ?.takeIf { diedOnModuleStream || StreamChoice.isSubstitute(it) }
-            ?.let { videoId ->
-                StreamChoice.refuseSubstitutes(videoId)
-                TrackLog.w(
-                    "夜莺音乐",
-                    "$videoId broke on a substituted stream; YouTube serves it for now",
-                    about = mediaId,
-                )
-                // And no swapping back to it mid-song either: the second look asks
-                // the same catalogues the same question and would cut the audio that
-                // just recovered to land on the same refusal.
-                QualityUpgrade.refuseUpgrades(videoId)
-            }
-        uri?.getQueryParameter("v")?.let(StreamChoice::forget)
+        // Source-backed items have no `v` query parameter: their stable media id
+        // (configId:trackId) is the key StreamChoice was written with. Falling
+        // back to mediaId is what lets a 403 on such a track release its choice
+        // instead of replaying the dead URL for the whole TTL.
+        val choiceId = uri?.getQueryParameter("v") ?: mediaId
+        if (diedOnModuleStream || StreamChoice.isSubstitute(choiceId)) {
+            StreamChoice.refuseSubstitutes(choiceId)
+            TrackLog.w(
+                "夜莺音乐",
+                "$choiceId broke on a substituted stream; YouTube serves it for now",
+                about = mediaId,
+            )
+            // And no swapping back to it mid-song either: the second look asks
+            // the same catalogues the same question and would cut the audio that
+            // just recovered to land on the same refusal.
+            QualityUpgrade.refuseUpgrades(choiceId)
+        }
+        // A stream with backup CDN URLs rotates to the next one and keeps the
+        // choice; everything else is released so it resolves afresh.
+        val rotated = StreamChoice.failover(mediaId, uri?.getQueryParameter("v"))
+        if (rotated != null) {
+            TrackLog.w("夜莺音乐", "$mediaId rotating to a backup stream URL", about = mediaId)
+        }
         // Read now, not after the delay: it describes the failure, and the
         // connection may be back by then.
         val networkFault = isNetworkFault(error)

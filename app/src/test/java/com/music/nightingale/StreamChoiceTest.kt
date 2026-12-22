@@ -32,6 +32,12 @@ class StreamChoiceTest {
         // Ids used below, cleared both ways round so a failure can't leak into
         // the next test through the shared object.
         (0..80).forEach { StreamChoice.forget("track-$it") }
+        listOf(
+            "source-cfg:123",
+            "source-cfg:backup",
+            "source-cfg:other",
+            "yt-video-id",
+        ).forEach(StreamChoice::forget)
     }
 
     @Test
@@ -91,5 +97,56 @@ class StreamChoiceTest {
         StreamChoice.remember("track-5", stream("aac.saavncdn.com"), substituted = true)
         StreamChoice.forget("track-5")
         assertNull(StreamChoice.of("track-5"))
+    }
+
+    /**
+     * PLAY-001: source-backed tracks carry no `v` query parameter. Their media
+     * id (configId:trackId) is the key the choice was remembered under, so a
+     * recovery that only forgot the `v` parameter left the dead selection in
+     * place for the whole TTL.
+     */
+    @Test
+    fun `a source track choice is released by its media id without a v parameter`() {
+        StreamChoice.remember("source-cfg:123", stream("primary.example"), substituted = true)
+        assertNull(StreamChoice.failover("source-cfg:123", youTubeVideoId = null))
+        assertNull(StreamChoice.of("source-cfg:123"))
+    }
+
+    @Test
+    fun `failover rotates through backup urls before releasing the choice`() {
+        StreamChoice.remember(
+            "source-cfg:backup",
+            SourceStream(
+                url = "https://primary.example/track.mp4",
+                format = StreamFormat(codec = "mp4", kbps = 320),
+                fallbackUrls = listOf(
+                    "https://backup1.example/track.mp4",
+                    "https://backup2.example/track.mp4",
+                ),
+            ),
+            substituted = true,
+        )
+
+        val first = StreamChoice.failover("source-cfg:backup", youTubeVideoId = null)
+        assertEquals("https://backup1.example/track.mp4", first?.url)
+        assertEquals(listOf("https://backup2.example/track.mp4"), first?.fallbackUrls)
+        assertEquals("https://backup1.example/track.mp4", StreamChoice.of("source-cfg:backup")?.url)
+
+        val second = StreamChoice.failover("source-cfg:backup", youTubeVideoId = null)
+        assertEquals("https://backup2.example/track.mp4", second?.url)
+        assertEquals(emptyList<String>(), second?.fallbackUrls)
+
+        // No backup left: the choice is dropped and resolves afresh.
+        assertNull(StreamChoice.failover("source-cfg:backup", youTubeVideoId = null))
+        assertNull(StreamChoice.of("source-cfg:backup"))
+    }
+
+    @Test
+    fun `failover clears a differing youtube key as well`() {
+        StreamChoice.remember("source-cfg:other", stream("primary.example"), substituted = true)
+        StreamChoice.remember("yt-video-id", stream("googlevideo.com"), substituted = false)
+        assertNull(StreamChoice.failover("source-cfg:other", youTubeVideoId = "yt-video-id"))
+        assertNull(StreamChoice.of("source-cfg:other"))
+        assertNull(StreamChoice.of("yt-video-id"))
     }
 }

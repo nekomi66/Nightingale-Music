@@ -40,6 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -50,8 +51,16 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.music.nightingale.data.domestic.KugouConceptClient
 import com.music.nightingale.data.domestic.KugouConceptStore
+import com.music.nightingale.data.domestic.KugouLoginVerification
 import com.music.nightingale.data.domestic.SodaMusicClient
 import com.music.nightingale.data.domestic.SodaMusicStore
+import com.music.nightingale.data.domestic.SodaQrLoginHandle
+import com.music.nightingale.data.domestic.SodaQrPollResult
+import com.music.nightingale.data.domestic.SodaQrStatus
+import com.music.nightingale.data.domestic.domesticCookieMarker
+import com.music.nightingale.data.domestic.domesticCookieValue
+import com.music.nightingale.data.domestic.mergeDomesticCookies
+import com.music.nightingale.data.domestic.parseKugouCookieOrPair
 import com.music.nightingale.data.domestic.sodaHasSessionCookie
 import com.music.nightingale.data.neri.BiliClient
 import com.music.nightingale.data.neri.BiliCookieStore
@@ -61,6 +70,32 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+/**
+ * Parses and server-validates a Kugou credential before anything is persisted.
+ * Returns null on success, or a user-facing failure message.
+ */
+private suspend fun validateAndSaveKugouLogin(merged: String): String? {
+    val parsed = parseKugouCookieOrPair(merged)
+        ?: return "未找到有效的 token/t 与 userid/KugooID（也支持 userid:token）"
+    return when (val result = KugouConceptClient.verifyLogin(parsed.token, parsed.userid)) {
+        is KugouLoginVerification.Valid -> {
+            val current = KugouConceptStore.state.value
+            KugouConceptStore.saveLogin(
+                token = parsed.token,
+                userid = parsed.userid,
+                dfid = parsed.dfid.ifBlank { current.dfid },
+                nickname = result.nickname.ifBlank { parsed.nickname },
+                vipType = if (result.vipType > 0) result.vipType else parsed.vipType,
+                vipToken = parsed.vipToken,
+                tokenFresh = false,
+            )
+            null
+        }
+        is KugouLoginVerification.Invalid -> result.message
+        is KugouLoginVerification.Unavailable -> result.message
+    }
+}
+
 enum class DomesticLoginPlatform(
     val displayName: String,
     val loginUrl: String,
@@ -68,6 +103,7 @@ enum class DomesticLoginPlatform(
     val hint: String,
     val useDesktopUa: Boolean = false,
     val supportsQr: Boolean = false,
+    val supportsWebLogin: Boolean = true,
 ) {
     NETEASE(
         displayName = "网易云音乐",
@@ -85,13 +121,13 @@ enum class DomesticLoginPlatform(
             "https://h5.kugou.com",
             "https://kugou.com",
         ),
-        hint = "支持酷狗官方扫码或网页登录（打开网页后点击右上角「登录」）",
+        hint = "支持酷狗官方扫码或网页登录（打开网页后手动点击右上角「登录」）",
         useDesktopUa = true,
         supportsQr = true,
     ),
     SODA(
         displayName = "汽水音乐",
-        loginUrl = "https://www.qishui.com/",
+        loginUrl = "",
         cookieDomains = listOf(
             "https://music.douyin.com",
             "https://www.qishui.com",
@@ -103,8 +139,9 @@ enum class DomesticLoginPlatform(
             "https://luna.douyin.com",
             "https://douyin.com",
         ),
-        hint = "使用抖音/汽水账号短信或扫码登录，成功后自动捕获",
-        useDesktopUa = true,
+        hint = "使用汽水音乐 App 扫码登录，成功后自动保存；也可手动粘贴 Cookie",
+        supportsQr = true,
+        supportsWebLogin = false,
     ),
     BILI(
         displayName = "Bilibili 音乐",
@@ -139,6 +176,16 @@ fun DomesticWebLoginDialog(
     onSuccess: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
+    // Some ROMs ship without a WebView provider; constructing WebView or
+    // touching CookieManager then throws MissingWebViewPackageException.
+    // Probe once, catching Throwable, and never touch either below if false.
+    val webViewAvailable = remember(context) {
+        runCatching {
+            WebView(context).also { it.destroy() }
+            true
+        }.getOrDefault(false)
+    }
     var progress by remember { mutableIntStateOf(0) }
     var currentUrl by remember { mutableStateOf(platform.loginUrl) }
     var captured by remember { mutableStateOf(false) }
@@ -146,7 +193,14 @@ fun DomesticWebLoginDialog(
     var status by remember { mutableStateOf("") }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var showPaste by remember { mutableStateOf(false) }
-    var showQr by remember(platform) { mutableStateOf(platform == DomesticLoginPlatform.KUGOU) }
+    var showQr by remember(platform, webViewAvailable) {
+        mutableStateOf(
+            platform.supportsQr &&
+                (platform == DomesticLoginPlatform.KUGOU ||
+                    platform == DomesticLoginPlatform.SODA ||
+                    !webViewAvailable),
+        )
+    }
     var pasteText by remember { mutableStateOf("") }
 
     // QR login state
@@ -155,48 +209,35 @@ fun DomesticWebLoginDialog(
     var qrFailed by remember(platform) { mutableStateOf(false) }
     var qrHint by remember(platform) { mutableStateOf("正在获取登录二维码…") }
     var qrNonce by remember(platform) { mutableIntStateOf(0) }
+    var sodaQr by remember(platform) { mutableStateOf<SodaQrLoginHandle?>(null) }
 
     val scope = rememberCoroutineScope()
 
     fun collectMergedCookies(extraRaw: String = ""): String {
-        val cm = CookieManager.getInstance()
-        cm.flush()
-        val map = LinkedHashMap<String, String>()
-        val domains = buildList {
-            add(currentUrl)
-            addAll(platform.cookieDomains)
-        }
-        fun ingest(raw: String) {
-            if (raw.isBlank()) return
-            raw.split(';').forEach { part ->
-                val idx = part.indexOf('=')
-                if (idx <= 0) return@forEach
-                val k = part.substring(0, idx).trim()
-                val v = part.substring(idx + 1).trim()
-                if (k.isEmpty() || v.isEmpty()) return@forEach
-                map[k] = v
-                if (k.equals("KuGoo", ignoreCase = true) && v.contains('&') && v.contains('=')) {
-                    v.split('&').forEach { sub ->
-                        val si = sub.indexOf('=')
-                        if (si > 0) {
-                            val sk = sub.substring(0, si).trim()
-                            val sv = sub.substring(si + 1).trim()
-                            if (sk.isNotEmpty() && sv.isNotEmpty()) map.putIfAbsent(sk, sv)
-                        }
-                    }
+        val raws = ArrayList<String>()
+        // Freshest source first: a page/pasted cookie must win over stale jar
+        // entries, and the current URL beats the static domain list.
+        if (extraRaw.isNotBlank()) raws += extraRaw
+        if (webViewAvailable) {
+            val cm = runCatching { CookieManager.getInstance() }.getOrNull()
+            if (cm != null) {
+                runCatching { cm.flush() }
+                val domains = buildList {
+                    if (currentUrl.isNotBlank()) add(currentUrl)
+                    addAll(platform.cookieDomains)
+                }
+                for (domain in domains) {
+                    runCatching { cm.getCookie(domain) }.getOrNull()
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { raws += it }
                 }
             }
         }
-        for (domain in domains) ingest(cm.getCookie(domain).orEmpty())
-        if (extraRaw.isNotBlank()) ingest(extraRaw)
-        return map.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        return mergeDomesticCookies(raws)
     }
 
     fun cookieValue(header: String, name: String): String =
-        header.split(';').map { it.trim() }
-            .firstOrNull { it.startsWith("$name=", ignoreCase = true) }
-            ?.substringAfter('=')
-            .orEmpty()
+        domesticCookieValue(header, name)
 
     /** Platform identity marker used to distinguish fresh login from pre-existing stale cookies. */
     fun marker(header: String): String {
@@ -206,18 +247,18 @@ fun DomesticWebLoginDialog(
             DomesticLoginPlatform.SODA -> listOf("sessionid", "sessionid_ss", "sid_tt", "sid_guard")
             DomesticLoginPlatform.KUGOU -> listOf("token", "t", "userid", "KugooID")
         }
-        names.forEach { name ->
-            val value = cookieValue(header, name)
-            if (value.isNotBlank() && value != "0") return "$name=$value"
-        }
-        return ""
+        return domesticCookieMarker(header, names)
     }
 
     // Always snapshot what is already in the shared WebView jar. A previous
     // account's HttpOnly cookie survives app logout, so without a baseline it
     // would be captured as a brand-new login the moment the dialog opens.
-    val baseline = remember(platform) {
-        marker(collectMergedCookies())
+    val baseline = remember(platform, webViewAvailable) {
+        if (!webViewAvailable || !platform.supportsWebLogin) {
+            ""
+        } else {
+            runCatching { marker(collectMergedCookies()) }.getOrDefault("")
+        }
     }
 
     fun finish(message: String) {
@@ -271,7 +312,7 @@ fun DomesticWebLoginDialog(
                     }
                     DomesticLoginPlatform.SODA -> {
                         if (!sodaHasSessionCookie(merged)) {
-                            if (force) status = "未检测到汽水/抖音登录态，请先完成短信或扫码登录"
+                            if (force) status = "未检测到汽水/抖音登录态，请先用汽水音乐 App 扫码登录或粘贴 Cookie"
                             return@launch
                         }
                         val session = SodaMusicClient.verifySession(merged)
@@ -284,9 +325,9 @@ fun DomesticWebLoginDialog(
                         finish("汽水音乐登录成功")
                     }
                     DomesticLoginPlatform.KUGOU -> {
-                        val saved = KugouConceptStore.saveFromCookieOrPair(merged)
-                        if (!saved) {
-                            if (force) status = "未检测到酷狗登录凭证，请先在网页右上角登录，或切到「扫码」登录"
+                        val failure = validateAndSaveKugouLogin(merged)
+                        if (failure != null) {
+                            if (force || failure.isNotBlank()) status = failure
                             return@launch
                         }
                         com.music.nightingale.data.domestic.AutoCheckInManager.triggerSoon()
@@ -300,52 +341,71 @@ fun DomesticWebLoginDialog(
         }
     }
 
-    // Periodic 2-second cookie + JS document.cookie poll while WebView is visible
+    // Periodic 2-second cookie poll while WebView is visible. (No page script
+    // is injected; the old Kugou click-the-login-button script caused loops.)
     LaunchedEffect(platform, showQr, showPaste, captured) {
         if (showQr || showPaste || captured) return@LaunchedEffect
         while (isActive && !captured) {
             delay(2_000L)
-            if (platform == DomesticLoginPlatform.KUGOU) {
-                webViewRef?.evaluateJavascript("document.cookie") { jsRaw ->
-                    val cleaned = jsRaw?.trim('"')?.replace("\\\"", "\"")?.replace("\\\\", "\\").orEmpty()
-                    tryCapture(force = false, extraCookieRaw = cleaned)
-                } ?: tryCapture(force = false)
-            } else {
-                tryCapture(force = false)
-            }
+            tryCapture(force = false)
         }
     }
 
-    // QR Code login flow for Kugou Concept Edition & Bilibili
+    // QR Code login flow for Kugou Concept Edition, Soda Music & Bilibili
     LaunchedEffect(platform, showQr, qrNonce) {
         if (!showQr || !platform.supportsQr || captured) return@LaunchedEffect
         qrKey = null
         qrUrl = null
+        sodaQr = null
         qrFailed = false
         qrHint = "正在生成官方登录二维码…"
-        val pair = when (platform) {
-            DomesticLoginPlatform.KUGOU -> KugouConceptClient.createQrLoginKey()
-            DomesticLoginPlatform.BILI -> BiliClient.createQrLoginKey()
-            else -> null
-        }
-        if (pair == null) {
-            qrFailed = true
-            qrHint = "二维码获取失败，请点下方刷新或切回网页登录"
-            return@LaunchedEffect
-        }
-        qrKey = pair.first
-        qrUrl = pair.second
-        qrHint = when (platform) {
-            DomesticLoginPlatform.KUGOU -> "请使用酷狗音乐或酷狗概念版 App 扫描二维码（可截图后用扫一扫相册识别）"
-            DomesticLoginPlatform.BILI -> "请使用 Bilibili App 扫描二维码（可截图后用扫一扫相册识别）"
-            else -> ""
+        when (platform) {
+            DomesticLoginPlatform.SODA -> {
+                qrHint = "正在获取汽水音乐登录二维码…"
+                val created = runCatching { SodaMusicClient.createQrLogin() }.getOrNull()
+                val handle = created?.handle
+                if (handle == null) {
+                    qrFailed = true
+                    qrHint = created?.error?.takeIf { it.isNotBlank() }
+                        ?.let { "二维码获取失败：$it" }
+                        ?: "二维码获取失败，请点下方刷新或使用 Cookie 登录"
+                    return@LaunchedEffect
+                }
+                sodaQr = handle
+                qrUrl = handle.scanContent
+                qrHint = "请使用汽水音乐 App 扫描二维码（可截图后用扫一扫相册识别）"
+            }
+            DomesticLoginPlatform.KUGOU, DomesticLoginPlatform.BILI -> {
+                val pair = when (platform) {
+                    DomesticLoginPlatform.KUGOU -> KugouConceptClient.createQrLoginKey()
+                    DomesticLoginPlatform.BILI -> BiliClient.createQrLoginKey()
+                    else -> null
+                }
+                if (pair == null) {
+                    qrFailed = true
+                    qrHint = if (platform.supportsWebLogin && webViewAvailable) {
+                        "二维码获取失败，请点下方刷新或切回网页登录"
+                    } else {
+                        "二维码获取失败，请点下方刷新或使用 Cookie 登录"
+                    }
+                    return@LaunchedEffect
+                }
+                qrKey = pair.first
+                qrUrl = pair.second
+                qrHint = when (platform) {
+                    DomesticLoginPlatform.KUGOU -> "请使用酷狗音乐或酷狗概念版 App 扫描二维码（可截图后用扫一扫相册识别）"
+                    DomesticLoginPlatform.BILI -> "请使用 Bilibili App 扫描二维码（可截图后用扫一扫相册识别）"
+                    else -> ""
+                }
+            }
+            else -> return@LaunchedEffect
         }
         var networkErrors = 0
         while (isActive && !captured && showQr) {
             delay(2_500L)
-            val key = qrKey ?: break
             when (platform) {
                 DomesticLoginPlatform.KUGOU -> {
+                    val key = qrKey ?: break
                     val (code, nick) = KugouConceptClient.pollQrLogin(key)
                     when (code) {
                         4 -> {
@@ -368,7 +428,7 @@ fun DomesticWebLoginDialog(
                         }
                         -2 -> {
                             qrFailed = true
-                            qrHint = "酷狗未返回有效登录凭证，请刷新二维码或改用网页登录"
+                            qrHint = "酷狗未返回有效登录凭证，请刷新二维码或改用 Cookie 登录"
                             break
                         }
                         -1 -> {
@@ -386,6 +446,7 @@ fun DomesticWebLoginDialog(
                     }
                 }
                 DomesticLoginPlatform.BILI -> {
+                    val key = qrKey ?: break
                     val (code, nick) = BiliClient.pollQrLogin(key)
                     when (code) {
                         0 -> {
@@ -397,6 +458,73 @@ fun DomesticWebLoginDialog(
                             qrFailed = true
                             qrHint = "二维码已过期，请点击下方刷新"
                             break
+                        }
+                    }
+                }
+                DomesticLoginPlatform.SODA -> {
+                    val handle = sodaQr ?: break
+                    val result = runCatching { SodaMusicClient.pollQrLogin(handle) }.getOrElse { error ->
+                        SodaQrPollResult(
+                            status = SodaQrStatus.ERROR,
+                            cookies = handle.cookies,
+                            message = error.message.orEmpty(),
+                        )
+                    }
+                    // Keep the isolated cookie jar updated for the next poll.
+                    sodaQr = handle.copy(cookies = result.cookies)
+                    when (result.status) {
+                        SodaQrStatus.CONFIRMED -> {
+                            networkErrors = 0
+                            com.music.nightingale.data.domestic.AutoCheckInManager.triggerSoon()
+                            finish(result.message.ifBlank { "汽水音乐登录成功" })
+                            break
+                        }
+                        SodaQrStatus.WAITING -> {
+                            networkErrors = 0
+                            qrHint = "请使用汽水音乐 App 扫描二维码…"
+                        }
+                        SodaQrStatus.SCANNED -> {
+                            networkErrors = 0
+                            qrHint = "已扫码，请在汽水音乐 App 内确认登录…"
+                        }
+                        SodaQrStatus.EXPIRED -> {
+                            qrFailed = true
+                            qrHint = "二维码已过期，请点击下方刷新"
+                            break
+                        }
+                        SodaQrStatus.RATE_LIMITED -> {
+                            qrFailed = true
+                            qrHint = result.message.ifBlank {
+                                "汽水音乐登录请求被限流，请稍后刷新二维码重试"
+                            }
+                            break
+                        }
+                        SodaQrStatus.VERIFICATION_REQUIRED -> {
+                            qrFailed = true
+                            qrHint = result.message.ifBlank {
+                                "汽水音乐要求安全验证，请在汽水音乐 App 内完成确认"
+                            }
+                            break
+                        }
+                        SodaQrStatus.VERIFICATION_FAILED -> {
+                            qrFailed = true
+                            qrHint = result.message.ifBlank {
+                                "扫码成功但账号校验失败，请刷新二维码重试"
+                            }
+                            break
+                        }
+                        SodaQrStatus.ERROR -> {
+                            networkErrors++
+                            if (networkErrors >= 3) {
+                                qrFailed = true
+                                qrHint = result.message.ifBlank {
+                                    "轮询登录状态失败，请检查网络后刷新二维码"
+                                }
+                                break
+                            }
+                            qrHint = result.message.ifBlank {
+                                "网络波动，正在重试登录状态…"
+                            }
                         }
                     }
                 }
@@ -452,8 +580,9 @@ fun DomesticWebLoginDialog(
                         finish("汽水音乐登录成功")
                     }
                     DomesticLoginPlatform.KUGOU -> {
-                        if (!KugouConceptStore.saveFromCookieOrPair(merged)) {
-                            status = "未找到有效的 token/t 与 userid/KugooID（也支持 userid:token）"
+                        val failure = validateAndSaveKugouLogin(merged)
+                        if (failure != null) {
+                            status = failure
                             return@launch
                         }
                         com.music.nightingale.data.domestic.AutoCheckInManager.triggerSoon()
@@ -524,7 +653,7 @@ fun DomesticWebLoginDialog(
                             )
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (platform.supportsQr) {
+                            if (platform.supportsQr && platform.supportsWebLogin && webViewAvailable) {
                                 Text(
                                     text = if (showQr) "网页" else "扫码",
                                     color = MaterialTheme.colorScheme.primary,
@@ -599,7 +728,11 @@ fun DomesticWebLoginDialog(
                                 ) {
                                     if (qrFailed) {
                                         Text(
-                                            text = "二维码不可用\n请点击下方刷新或改用网页登录",
+                                            text = if (platform.supportsWebLogin && webViewAvailable) {
+                                                "二维码不可用\n请点击下方刷新或改用网页登录"
+                                            } else {
+                                                "二维码不可用\n请点击下方刷新，或使用「Cookie」手动粘贴"
+                                            },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             textAlign = TextAlign.Center,
@@ -629,13 +762,81 @@ fun DomesticWebLoginDialog(
                                         .clickable { qrNonce++ }
                                         .padding(horizontal = 16.dp, vertical = 10.dp),
                                 )
+                                if (platform.supportsWebLogin && webViewAvailable) {
+                                    Text(
+                                        text = "改用网页登录",
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                                            .clickable { showQr = false }
+                                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                                    )
+                                } else {
+                                    Text(
+                                        text = "改用 Cookie 登录",
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                                            .clickable {
+                                                showPaste = true
+                                                status = ""
+                                            }
+                                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                                    )
+                                }
+                            }
+                        }
+                    } else if (!webViewAvailable) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(horizontal = 28.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Text(
+                                text = "当前设备缺少可用的系统 WebView，无法打开网页登录。",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.Center,
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = "请使用官方扫码登录，或手动粘贴 Cookie。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                            Spacer(Modifier.height(20.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                                if (platform.supportsQr) {
+                                    Text(
+                                        text = "使用扫码登录",
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
+                                            .clickable {
+                                                showQr = true
+                                                status = ""
+                                            }
+                                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                                    )
+                                }
                                 Text(
-                                    text = "改用网页登录",
+                                    text = "粘贴 Cookie",
                                     color = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(MaterialTheme.colorScheme.surfaceVariant)
-                                        .clickable { showQr = false }
+                                        .clickable {
+                                            showPaste = true
+                                            status = ""
+                                        }
                                         .padding(horizontal = 16.dp, vertical = 10.dp),
                                 )
                             }
@@ -676,22 +877,10 @@ fun DomesticWebLoginDialog(
 
                                             override fun onPageFinished(view: WebView?, url: String?) {
                                                 if (!url.isNullOrBlank()) currentUrl = url
-                                                if (platform == DomesticLoginPlatform.KUGOU &&
-                                                    url?.contains("www.kugou.com", ignoreCase = true) == true
-                                                ) {
-                                                    view?.evaluateJavascript(
-                                                        """(function(){
-                                                            var btn = document.querySelector('#login_btn, .login_btn, .kg_uc_login, a[href*="login"]');
-                                                            if (btn && !document.cookie.includes('KugooID=')) { btn.click(); }
-                                                            return document.cookie;
-                                                        })();""",
-                                                    ) { jsRaw ->
-                                                        val cleaned = jsRaw?.trim('"')?.replace("\\\"", "\"")?.replace("\\\\", "\\").orEmpty()
-                                                        tryCapture(force = false, extraCookieRaw = cleaned)
-                                                    }
-                                                } else {
-                                                    tryCapture(force = false)
-                                                }
+                                                // Do not inject click/navigation scripts here:
+                                                // repeatedly clicking Kugou's login button reloaded
+                                                // the page in a loop. Only observe cookies.
+                                                tryCapture(force = false)
                                             }
                                         }
                                         loadUrl(platform.loginUrl)

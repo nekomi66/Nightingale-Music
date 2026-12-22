@@ -534,7 +534,7 @@ fun rememberPlayerState(controller: MediaController?): PlayerState {
                 )
             }
             override fun onPlayerErrorChanged(error: androidx.media3.common.PlaybackException?) {
-                sync(error?.let { "Playback failed: ${it.errorCodeName}" })
+                sync(error?.let { playbackFailureMessage(it.errorCodeName, it.cause) })
             }
         }
         player.addListener(listener)
@@ -1050,3 +1050,32 @@ suspend fun MediaController.playSongs(songs: List<Song>, startIndex: Int) {
  */
 internal fun queueStartIndex(requestedIndex: Int, itemCount: Int, shuffled: Boolean): Int =
     if (shuffled) 0 else requestedIndex.coerceIn(0, itemCount - 1)
+
+/**
+ * The user-facing playback failure, carrying the deepest cause message when
+ * there is one. The resolver now throws an IOException whose message names the
+ * last operative source failure (a 403, a timeout, ...); showing only the
+ * generic Media3 error code hid exactly that reason from the listener.
+ */
+internal fun playbackFailureMessage(errorCodeName: String, cause: Throwable?): String {
+    val detail = playbackFailureDetail(cause)
+    return if (detail == null) {
+        "Playback failed: $errorCodeName"
+    } else {
+        "Playback failed: $errorCodeName — $detail"
+    }
+}
+
+private fun playbackFailureDetail(cause: Throwable?): String? {
+    var current = cause
+    var detail: String? = null
+    var depth = 0
+    while (current != null && depth < 8) {
+        current.message?.trim()?.takeIf { it.isNotEmpty() }?.let { detail = it }
+        val next = current.cause
+        if (next === current) break
+        current = next
+        depth++
+    }
+    return detail?.take(200)
+}

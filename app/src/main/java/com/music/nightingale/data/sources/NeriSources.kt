@@ -175,6 +175,7 @@ class BiliSource(
         if (resolved.isPreview) return null
         return SourceStream(
             url = resolved.url,
+            fallbackUrls = resolved.fallbackUrls,
             format = StreamFormat(
                 codec = resolved.codec,
                 kbps = (resolved.bandwidth / 1000L).toInt().takeIf { it > 0 },
@@ -311,7 +312,10 @@ class KugouConceptSource(
         // TrackMatcher already builds the title/artist and title-only variants;
         // honour its query instead of repeating the first one on every pass.
         val searchQuery = query.trim()
+        val store = com.music.nightingale.data.domestic.KugouConceptStore.state.value
+        val canPlayVip = store.isLoggedIn && store.vipType > 0
         return com.music.nightingale.data.domestic.KugouConceptClient.searchSongs(searchQuery, limit)
+            .filter { canPlayVip || (!it.vipRequired && !it.trialOnly) }
             .map { it.toSong(configId) }
     }
 
@@ -330,10 +334,12 @@ class KugouConceptSource(
             preferLossless = preferLossless,
             sqHash = sqHash,
             hqHash = hqHash,
+            maxKbps = (request as? StreamRequest.Capped)?.maxKbps,
         ) ?: return null
         if (resolved.isPreview) return null
         return SourceStream(
             url = resolved.url,
+            fallbackUrls = resolved.fallbackUrls,
             format = StreamFormat(
                 codec = resolved.codec,
                 kbps = resolved.bitrateKbps.takeIf { it > 0 },
@@ -378,9 +384,9 @@ class SodaMusicSource(
         val loggedIn = com.music.nightingale.data.domestic.SodaMusicStore.isLoggedIn
         return SourceHealth.Ok(
             if (loggedIn) {
-                "汽水已登录；搜索/完整播放仍需官方客户端签名（当前仅推荐流/部分公开音轨）"
+                "汽水已登录；可访问个人歌单，播放使用公开 H5 音轨（通常为 AAC/M4A，试听按实际时长识别）"
             } else {
-                "汽水推荐流可匿名浏览；搜索/完整播放需官方签名与登录"
+                "汽水推荐流和搜索可匿名使用；扫码登录后可访问个人歌单，完整播放以公开 H5 音轨为准"
             },
         )
     }

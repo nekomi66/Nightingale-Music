@@ -113,7 +113,7 @@ private val UPSTREAM_CREDITS = listOf(
         repo = "https://github.com/DaviRain-Su/mygo-music-qishui",
         license = "开源协议参考",
         role = "汽水音乐曲库与推荐流",
-        contribution = "参考汽水音乐（Soda Music / Luna）搜索、个性化推荐流、封面与音轨解析设计，并内置多源无损兜底播放与每日打卡。",
+        contribution = "参考汽水音乐（Soda Music / Luna）扫码登录、个人歌单、搜索、推荐流与音轨解析设计，公开音轨按实际返回的 AAC/M4A 播放。",
     ),
 )
 

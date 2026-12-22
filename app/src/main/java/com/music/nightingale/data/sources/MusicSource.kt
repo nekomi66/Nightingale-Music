@@ -54,6 +54,13 @@ data class SourceStream(
     val sourceConfigId: String? = null,
     /** True when the upstream platform explicitly returned a VIP trial / free preview clip. */
     val isPreview: Boolean = false,
+    /**
+     * Additional CDN URLs for the same rendition, in the order they should be
+     * tried after [url]. Bilibili hands several `backupUrl`s beside its primary
+     * DASH URL; a source that only keeps [url] loses them. Playback rotates
+     * through these on a failed open before re-resolving the track.
+     */
+    val fallbackUrls: List<String> = emptyList(),
 )
 
 /**

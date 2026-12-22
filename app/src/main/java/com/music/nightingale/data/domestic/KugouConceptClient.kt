@@ -3,6 +3,7 @@ package com.music.nightingale.data.domestic
 import android.content.Context
 import android.content.SharedPreferences
 import com.music.nightingale.auth.EncryptedPrefs
+import com.music.nightingale.data.DebugLog
 import com.music.nightingale.data.Http
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -14,7 +15,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -30,6 +30,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -76,6 +77,7 @@ object KugouConceptStore {
 
     val isLoggedIn: Boolean get() = _state.value.isLoggedIn
 
+    @Synchronized
     fun init(context: Context) {
         val store = EncryptedPrefs.open(context, PREF_ENC, PREF_PLAIN)
         prefs = store
@@ -100,6 +102,7 @@ object KugouConceptStore {
         )
     }
 
+    @Synchronized
     fun saveLogin(
         token: String,
         userid: String,
@@ -107,6 +110,13 @@ object KugouConceptStore {
         nickname: String = "",
         vipType: Int = 0,
         vipToken: String = "",
+        /**
+         * True for a token the server just issued (QR login); false for a
+         * token imported from a cookie/paste whose age is unknown, so the
+         * first authenticated request verifies/refreshes it instead of
+         * trusting it for another six days.
+         */
+        tokenFresh: Boolean = true,
     ) {
         val cleanToken = token.trim()
         val cleanUid = userid.trim()
@@ -124,7 +134,7 @@ object KugouConceptStore {
             lastCheckInDay = if (sameAccount) old.lastCheckInDay else "",
             lastCheckInMessage = if (sameAccount) old.lastCheckInMessage else "",
             lastTokenRefresh = if (!sameAccount || tokenChanged) {
-                System.currentTimeMillis()
+                if (tokenFresh) System.currentTimeMillis() else 0L
             } else {
                 old.lastTokenRefresh
             },
@@ -144,29 +154,62 @@ object KugouConceptStore {
     }
 
     /** Stores the token returned by Kugou's `/v4/login_by_token` refresh. */
+    @Synchronized
     fun applyTokenRefresh(
         token: String,
         userid: String,
         vipType: Int = 0,
         vipToken: String = "",
+        /**
+         * True when the response actually carried `vip_type`/`vip_token`.
+         * An explicit 0/empty value must clear an expired VIP state; absent
+         * fields keep the old value (the pre-existing behaviour).
+         */
+        vipTypePresent: Boolean = false,
+        vipTokenPresent: Boolean = false,
     ) {
         val cleanToken = token.trim()
         val cleanUid = userid.trim().ifBlank { _state.value.userid }
         if (cleanToken.isBlank() || cleanUid.isBlank() || cleanUid == "0") return
         val old = _state.value
-        val next = old.copy(
+        val sameAccount = old.isLoggedIn && old.userid == cleanUid
+        val base = if (sameAccount) {
+            old
+        } else {
+            // Refreshing into a different account must not inherit the old
+            // account's nickname, check-in day or VIP state.
+            old.copy(
+                nickname = "",
+                vipType = 0,
+                vipToken = "",
+                lastCheckInDay = "",
+                lastCheckInMessage = "",
+            )
+        }
+        val next = base.copy(
             token = cleanToken,
             userid = cleanUid,
-            vipType = if (vipType > 0) vipType else old.vipType,
-            vipToken = vipToken.trim().ifBlank { old.vipToken },
+            vipType = when {
+                vipTypePresent -> vipType.coerceAtLeast(0)
+                vipType > 0 -> vipType
+                else -> base.vipType
+            },
+            vipToken = when {
+                vipTokenPresent -> vipToken.trim()
+                vipToken.isNotBlank() -> vipToken.trim()
+                else -> base.vipToken
+            },
             lastTokenRefresh = System.currentTimeMillis(),
         )
         _state.value = next
         prefs?.edit()
             ?.putString(KEY_TOKEN, next.token)
             ?.putString(KEY_USERID, next.userid)
+            ?.putString(KEY_NICKNAME, next.nickname)
             ?.putInt(KEY_VIP_TYPE, next.vipType)
             ?.putString(KEY_VIP_TOKEN, next.vipToken)
+            ?.putString(KEY_LAST_DAY, next.lastCheckInDay)
+            ?.putString(KEY_LAST_MSG, next.lastCheckInMessage)
             ?.putLong(KEY_LAST_TOKEN_REFRESH, next.lastTokenRefresh)
             ?.apply()
     }
@@ -174,88 +217,34 @@ object KugouConceptStore {
     /**
      * Accepts raw cookie strings (including compound `KuGoo=KugooID=...&t=...&NickName=...`),
      * `token=...; userid=...`, `t=...; KugooID=...`, or `userid:token`.
+     *
+     * Parsing itself lives in [parseKugouCookieOrPair] so the source-group
+     * rules can be unit tested without Android. Imported credentials age is
+     * unknown, so they are stored with `tokenFresh = false` and the next
+     * authenticated call refreshes/verifies them.
      */
+    @Synchronized
     fun saveFromCookieOrPair(raw: String): Boolean {
-        fun decode(value: String): String = runCatching {
-            // URLDecoder turns '+' into a space; Kugou tokens can contain '+'.
-            java.net.URLDecoder.decode(value.replace("+", "%2B"), "UTF-8")
-        }.getOrDefault(value)
-
-        val trimmed = raw.trim()
-        if (trimmed.contains("=")) {
-            val independent = LinkedHashMap<String, String>()
-            val composite = LinkedHashMap<String, String>()
-            trimmed.split(';').forEach { part ->
-                val idx = part.indexOf('=')
-                if (idx <= 0) return@forEach
-                val key = part.substring(0, idx).trim().lowercase(Locale.ROOT)
-                val value = decode(part.substring(idx + 1).trim())
-                if (key.isEmpty() || value.isEmpty()) return@forEach
-                if (key == "kugoo" || (value.contains('&') && value.contains('='))) {
-                    // Compound KuGoo=KugooID=...&t=...&NickName=... is the
-                    // freshest credential set; independent domain cookies can
-                    // be stale leftovers from a previous account.
-                    value.split('&').forEach { sub ->
-                        val si = sub.indexOf('=')
-                        if (si > 0) {
-                            val sk = sub.substring(0, si).trim().lowercase(Locale.ROOT)
-                            val sv = decode(sub.substring(si + 1).trim())
-                            if (sk.isNotEmpty() && sv.isNotEmpty()) composite[sk] = sv
-                        }
-                    }
-                } else {
-                    independent[key] = value
-                }
-            }
-            val map = LinkedHashMap<String, String>().apply {
-                putAll(independent)
-                putAll(composite)
-            }
-            // Composite alias names must win over any independent-domain
-            // leftovers even when the field names differ (token vs t,
-            // userid vs KugooID). Otherwise a new token can be paired with an
-            // old userid from another cookie.
-            val tok = listOf(composite["token"], composite["t"], independent["token"], independent["t"])
-                .firstOrNull { !it.isNullOrBlank() } ?: ""
-            val uid = listOf(
-                composite["userid"],
-                composite["kugooid"],
-                composite["kugouid"],
-                independent["userid"],
-                independent["kugooid"],
-                independent["kugouid"],
-            ).firstOrNull { !it.isNullOrBlank() && it != "0" } ?: ""
-            val dfid = map["dfid"]?.takeIf { it.isNotBlank() && it != "-" }
-                ?: map["kg_dfid"]?.takeIf { it.isNotBlank() && it != "-" }
-                ?: _state.value.dfid
-            val vt = map["vip_token"] ?: ""
-            val vtInt = map["vip_type"]?.toIntOrNull() ?: 0
-            val nick = map["nickname"]?.takeIf { it.isNotBlank() }
-                ?: map["ku_nick"]?.takeIf { it.isNotBlank() }
-                ?: map["nick"]?.takeIf { it.isNotBlank() }
-                ?: ""
-            if (tok.isNotBlank() && uid.isNotBlank()) {
-                saveLogin(token = tok, userid = uid, dfid = dfid, nickname = nick, vipToken = vt, vipType = vtInt)
-                return true
-            }
-            return false
-        } else if (trimmed.contains(":")) {
-            val parts = trimmed.split(":", limit = 2)
-            val uid = parts[0].trim()
-            val tok = parts[1].trim()
-            if (uid.isNotBlank() && uid != "0" && tok.isNotBlank()) {
-                saveLogin(token = tok, userid = uid)
-                return true
-            }
-        }
-        return false
+        val parsed = parseKugouCookieOrPair(raw) ?: return false
+        saveLogin(
+            token = parsed.token,
+            userid = parsed.userid,
+            dfid = parsed.dfid.ifBlank { _state.value.dfid },
+            nickname = parsed.nickname,
+            vipType = parsed.vipType,
+            vipToken = parsed.vipToken,
+            tokenFresh = false,
+        )
+        return true
     }
 
+    @Synchronized
     fun setAutoCheckInEnabled(enabled: Boolean) {
         _state.value = _state.value.copy(autoCheckInEnabled = enabled)
         prefs?.edit()?.putBoolean(KEY_AUTO_CHECKIN, enabled)?.apply()
     }
 
+    @Synchronized
     fun recordCheckIn(day: String, message: String, vipType: Int = _state.value.vipType) {
         _state.value = _state.value.copy(
             lastCheckInDay = day,
@@ -270,14 +259,19 @@ object KugouConceptStore {
     }
 
     /** Records a failed attempt without marking today as successfully claimed. */
+    @Synchronized
     fun recordFailure(message: String) {
         _state.value = _state.value.copy(lastCheckInMessage = message)
         prefs?.edit()?.putString(KEY_LAST_MSG, message)?.apply()
     }
 
+    @Synchronized
     fun clear() {
         val current = _state.value
         _state.value = Credentials(
+            // dfid is a device-level identifier (like mid): keep it in memory
+            // and on disk so a logout+login in the same process does not
+            // degrade to "-" while a restart would read the old value back.
             dfid = current.dfid,
             mid = current.mid,
             autoCheckInEnabled = current.autoCheckInEnabled,
@@ -300,29 +294,6 @@ object KugouConceptStore {
     }
 }
 
-data class KugouTrack(
-    val hash: String,
-    val sqHash: String? = null,
-    val hqHash: String? = null,
-    val albumId: String = "0",
-    val albumAudioId: String = "0",
-    val title: String,
-    val artist: String,
-    val album: String? = null,
-    val durationSec: Int = 0,
-    val coverUrl: String? = null,
-)
-
-data class KugouStream(
-    val url: String,
-    val bitrateKbps: Int,
-    val codec: String,
-    val isLossless: Boolean,
-    val durationSec: Int = 0,
-    val fileSizeBytes: Long = 0L,
-    val isPreview: Boolean = false,
-)
-
 data class KugouCheckInResult(
     val success: Boolean,
     val summary: String,
@@ -332,6 +303,8 @@ data class KugouCheckInResult(
 data class KugouTokenRefreshResult(
     val success: Boolean,
     val message: String,
+    /** The server explicitly rejected the saved token (20017/20018/401/403). */
+    val authInvalid: Boolean = false,
 )
 
 /**
@@ -351,8 +324,6 @@ object KugouConceptClient {
     private const val LITE_APPID = "3116"
     private const val LITE_CLIENTVER = "11440"
     private const val SRC_APPID = "2919"
-    private const val LITE_ANDROID_SALT = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA"
-    private const val WEB_SALT = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
     private const val TRACKER_KEY_SALT = "185672dd44712f60bb1736df5a377e82"
     private const val ANDROID_UA = "Android12-AndroidPhone-11440-201-0-KugouLite-wifi"
     private const val LISTEN_REPORT_UA =
@@ -363,11 +334,12 @@ object KugouConceptClient {
     private const val LITE_AES_IV = "adc01946dba4fdf7"
     private const val LITE_RSA_PUBLIC_KEY =
         "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDECi0Np2UR87scwrvTr72L6oO01rBbbBPriSDFPxr3Z5syug0O24QyQO8bg27+0+4kBzTBTBOZ/WWU0WryL1JSXRTXLgFVxtzIY41Pe7lPOgsfTCn5kZcvKhYKJesKnnJDNr5/abvTGf+rHG3YRwsCHcQ08/q6ifSioBszvb3QiwIDAQAB"
-    private const val TOKEN_REFRESH_INTERVAL_MS = 6L * 24 * 60 * 60 * 1000
-    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val BEIJING_ZONE = ZoneId.of("Asia/Shanghai")
     private val DAY_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.US)
     private val claimMutex = Mutex()
+    private val tokenRefreshMutex = Mutex()
+    /** playlist listid/global_collection_id lookup, keyed by userid|id. */
+    private val playlistCache = ConcurrentHashMap<String, KugouUserPlaylist>()
 
     fun beijingToday(): String = ZonedDateTime.now(BEIJING_ZONE).format(DAY_FMT)
 
@@ -378,34 +350,36 @@ object KugouConceptClient {
     )
 
     fun signAndroid(params: Map<String, String>, body: String = ""): String {
-        val sorted = params.keys.sorted().joinToString("") { k -> "$k=${params[k].orEmpty()}" }
-        return KugouConceptStore.md5Hex("$LITE_ANDROID_SALT$sorted$body$LITE_ANDROID_SALT")
+        return kugouSignAndroid(params, body)
     }
 
     fun signWeb(params: Map<String, String>, body: String = ""): String {
-        val sorted = params.keys.sorted().joinToString("") { k -> "$k=${params[k].orEmpty()}" }
-        return KugouConceptStore.md5Hex("$WEB_SALT$sorted$body$WEB_SALT")
+        return kugouSignWeb(params, body)
     }
 
-    private fun defaultAndroidParams(extra: Map<String, String> = emptyMap()): LinkedHashMap<String, String> {
-        val creds = KugouConceptStore.state.value
-        val nowSec = (System.currentTimeMillis() / 1000L).toString()
-        return linkedMapOf<String, String>().apply {
-            put("dfid", creds.dfid.ifBlank { "-" })
-            put("mid", creds.mid.ifBlank { KugouConceptStore.md5Hex("nightingale") })
-            put("uuid", creds.mid.ifBlank { KugouConceptStore.md5Hex("nightingale") })
-            put("appid", LITE_APPID)
-            put("clientver", LITE_CLIENTVER)
-            put("clienttime", nowSec)
-            if (creds.isLoggedIn) {
-                put("userid", creds.userid)
-                put("token", creds.token)
-            }
-            putAll(extra)
-        }
+    private fun snapshot(creds: KugouConceptStore.Credentials): KugouAuthSnapshot =
+        KugouAuthSnapshot(
+            token = creds.token,
+            userid = creds.userid,
+            dfid = creds.dfid,
+            mid = creds.mid,
+            vipType = creds.vipType,
+            vipToken = creds.vipToken,
+        )
+
+    private fun sameAccount(creds: KugouConceptStore.Credentials): Boolean {
+        val current = KugouConceptStore.state.value
+        return current.isLoggedIn && current.userid == creds.userid && current.token == creds.token
     }
 
-    private fun executeGateway(
+    /**
+     * Executes one signed gateway call and returns a structured result. A
+     * non-2xx response or a Kugou business error still keeps its body so the
+     * caller can read `error_code`/`msg`; only transport failures lose it.
+     * The log line carries method/path, HTTP status, failure class, code and a
+     * redacted message — never tokens, signatures or query strings.
+     */
+    private fun executeGatewayResult(
         baseUrl: String = "https://gateway.kugou.com",
         path: String,
         method: String = "GET",
@@ -414,54 +388,44 @@ object KugouConceptClient {
         formBody: Map<String, String>? = null,
         routerHost: String? = null,
         userAgent: String? = null,
-    ): String? {
-        val params = defaultAndroidParams(extraParams)
-        val signPayload = jsonBody ?: ""
-        val signature = signAndroid(params, signPayload)
-        val urlBuilder = "$baseUrl$path".toHttpUrl().newBuilder()
-        params.forEach { (k, v) -> urlBuilder.addQueryParameter(k, v) }
-        urlBuilder.addQueryParameter("signature", signature)
-
-        val creds = KugouConceptStore.state.value
-        val reqBuilder = Request.Builder()
-            .url(urlBuilder.build())
-            .header("User-Agent", userAgent ?: ANDROID_UA)
-            .header("dfid", creds.dfid.ifBlank { "-" })
-            .header("mid", creds.mid)
-            .header("clienttime", params["clienttime"].orEmpty())
-        if (!routerHost.isNullOrBlank()) {
-            reqBuilder.header("x-router", routerHost)
-        }
-
-        when {
-            method.equals("POST", ignoreCase = true) && jsonBody != null -> {
-                reqBuilder.post(jsonBody.toRequestBody(JSON_MEDIA))
+        creds: KugouConceptStore.Credentials = KugouConceptStore.state.value,
+    ): KugouGatewayResult {
+        val request = buildKugouGatewayRequest(
+            auth = snapshot(creds),
+            path = path,
+            nowSec = System.currentTimeMillis() / 1000L,
+            method = method,
+            baseUrl = baseUrl,
+            extraParams = extraParams,
+            jsonBody = jsonBody,
+            formBody = formBody,
+            routerHost = routerHost,
+            userAgent = userAgent,
+        )
+        val result = runCatching {
+            val reqBuilder = Request.Builder().url(request.url)
+            request.headers.forEach { (key, value) -> reqBuilder.header(key, value) }
+            if (request.method == "POST") {
+                val mediaType = (request.contentType ?: "application/json; charset=utf-8").toMediaType()
+                reqBuilder.post((request.body ?: "").toRequestBody(mediaType))
+            } else {
+                reqBuilder.get()
             }
-            method.equals("POST", ignoreCase = true) -> {
-                val fb = FormBody.Builder()
-                formBody?.forEach { (k, v) -> fb.add(k, v) }
-                reqBuilder.post(fb.build())
-            }
-            else -> reqBuilder.get()
-        }
-
-        return runCatching {
             Http.apiClient.newCall(reqBuilder.build()).execute().use { resp ->
-                // Kugou may carry 130012/30002 in a non-2xx JSON body. Preserve
-                // the body so the caller can still classify it.
-                resp.body.string().takeIf { it.isNotBlank() }
+                val body = runCatching { resp.body.string() }.getOrNull()
+                classifyKugouGatewayResponse(resp.code, body)
             }
-        }.getOrNull()
-    }
-
-    private fun normalizeCoverUrl(raw: String?): String? {
-        val clean = raw?.trim().orEmpty()
-        if (clean.isBlank()) return null
-        return clean
-            .replace("{size}", "480")
-            .replaceFirst("http://imge.kugou.com", "https://imgessl.kugou.com")
-            .replaceFirst("https://imge.kugou.com", "https://imgessl.kugou.com")
-            .replaceFirst("http://", "https://")
+        }.getOrElse { error ->
+            classifyKugouGatewayException(error)
+        }
+        val logLine = "path=$path method=${request.method} ${result.describe()} " +
+            "msg=${kugouRedactForLog(result.failureMessage ?: result.errorMessage.orEmpty())}"
+        if (result.isSuccess) {
+            DebugLog.d("KugouGateway", logLine)
+        } else {
+            DebugLog.w("KugouGateway", logLine)
+        }
+        return result
     }
 
     /** Searches Kugou Concept Edition songs (`/v3/search/song`, fallback `/v2/search/song`). */
@@ -471,7 +435,7 @@ object KugouConceptClient {
         if (q.isBlank()) return@withContext emptyList()
 
         // Primary: Concept Edition v3 signed gateway search (returns full Image + trans_param.union_cover)
-        val gatewayBody = executeGateway(
+        val gatewayBody = executeGatewayResult(
             path = "/v3/search/song",
             method = "GET",
             extraParams = mapOf(
@@ -486,12 +450,12 @@ object KugouConceptClient {
             ),
             routerHost = "complexsearch.kugou.com",
         )
-        val parsed = gatewayBody?.let(::parseSearchLists).orEmpty()
+        val parsed = gatewayBody.body?.let(::parseKugouSearchLists).orEmpty()
         if (parsed.isNotEmpty()) return@withContext parsed
 
         // Fallback: v2 signed gateway search
         currentCoroutineContext().ensureActive()
-        val v2Body = executeGateway(
+        val v2Body = executeGatewayResult(
             path = "/v2/search/song",
             method = "GET",
             extraParams = mapOf(
@@ -505,84 +469,7 @@ object KugouConceptClient {
             ),
             routerHost = "complexsearch.kugou.com",
         )
-        v2Body?.let(::parseSearchLists).orEmpty()
-    }
-
-    private fun parseSearchLists(body: String): List<KugouTrack> {
-        val root = runCatching { JSONObject(body) }.getOrNull() ?: return emptyList()
-        val lists = root.optJSONObject("data")?.optJSONArray("lists") ?: return emptyList()
-        return buildList {
-            for (i in 0 until lists.length()) {
-                val obj = lists.optJSONObject(i) ?: continue
-                val hash = obj.optString("FileHash").ifBlank { obj.optString("Hash") }.trim()
-                if (hash.isBlank()) continue
-                val sqHash = obj.optString("SQFileHash")
-                    .ifBlank { obj.optJSONObject("SQ")?.optString("Hash").orEmpty() }
-                    .takeIf { it.isNotBlank() }
-                val hqHash = obj.optString("HQFileHash")
-                    .ifBlank { obj.optJSONObject("HQ")?.optString("Hash").orEmpty() }
-                    .takeIf { it.isNotBlank() }
-                val baseTitle = obj.optString("SongName").ifBlank { obj.optString("OriSongName") }
-                val suffix = obj.optString("Suffix")
-                val title = (if (suffix.isNotBlank() && !baseTitle.contains(suffix)) {
-                    baseTitle + suffix
-                } else {
-                    baseTitle
-                })
-                    .replace(Regex("<[^>]+>"), "").trim()
-                if (title.isBlank()) continue
-                val artist = obj.optString("SingerName").replace(Regex("<[^>]+>"), "")
-                    .replace("、", " / ").trim().ifBlank { "未知歌手" }
-                val album = obj.optString("AlbumName").takeIf { it.isNotBlank() }
-                val rawCover = obj.optString("Image").takeIf { it.isNotBlank() }
-                    ?: obj.optJSONObject("trans_param")?.optString("union_cover")?.takeIf { it.isNotBlank() }
-                    ?: obj.optString("AlbumImage").takeIf { it.isNotBlank() }
-                val cover = normalizeCoverUrl(rawCover)
-                add(
-                    KugouTrack(
-                        hash = hash,
-                        sqHash = sqHash,
-                        hqHash = hqHash,
-                        albumId = obj.optString("AlbumID", "0"),
-                        albumAudioId = obj.optString("MixSongID", obj.optString("Scid", "0")),
-                        title = title,
-                        artist = artist,
-                        album = album,
-                        durationSec = obj.optInt("Duration", 0),
-                        coverUrl = cover,
-                    ),
-                )
-            }
-        }
-    }
-
-    private fun parseMobileV3Search(body: String): List<KugouTrack> {
-        val root = runCatching { JSONObject(body) }.getOrNull() ?: return emptyList()
-        val info = root.optJSONObject("data")?.optJSONArray("info") ?: return emptyList()
-        return buildList {
-            for (i in 0 until info.length()) {
-                val obj = info.optJSONObject(i) ?: continue
-                val hash = obj.optString("hash").trim()
-                if (hash.isBlank()) continue
-                val title = obj.optString("songname").ifBlank { obj.optString("filename") }.trim()
-                if (title.isBlank()) continue
-                val artist = obj.optString("singername").replace("、", " / ").trim().ifBlank { "未知歌手" }
-                add(
-                    KugouTrack(
-                        hash = hash,
-                        sqHash = obj.optString("sqhash").takeIf { it.isNotBlank() },
-                        hqHash = obj.optString("320hash").takeIf { it.isNotBlank() },
-                        albumId = obj.optString("album_id", "0"),
-                        albumAudioId = obj.optString("album_audio_id", "0"),
-                        title = title,
-                        artist = artist,
-                        album = obj.optString("album_name").takeIf { it.isNotBlank() },
-                        durationSec = obj.optInt("duration", 0),
-                        coverUrl = null,
-                    ),
-                )
-            }
-        }
+        v2Body.body?.let(::parseKugouSearchLists).orEmpty()
     }
 
     /** Resolves Kugou Concept Edition full-length audio stream URL (`/v6/priv_url` + `/v5/url` fallback). */
@@ -594,6 +481,13 @@ object KugouConceptClient {
         sqHash: String? = null,
         hqHash: String? = null,
         expectedDurationSec: Int = 0,
+        /**
+         * Upper bound from [com.music.nightingale.data.sources.StreamRequest.Capped].
+         * The quality list, the request body and the parsed candidates all
+         * respect it; Kugou's lowest tier is 128 kbps, so caps below 128 are
+         * clamped to that floor. Null = no cap.
+         */
+        maxKbps: Int? = null,
     ): KugouStream? = withContext(Dispatchers.IO) {
         ensureFreshLoginToken()
         val creds = KugouConceptStore.state.value
@@ -601,118 +495,76 @@ object KugouConceptClient {
         val cleanSq = sqHash?.trim()?.takeIf { it.isNotBlank() }?.lowercase(Locale.ROOT)
         val cleanHq = hqHash?.trim()?.takeIf { it.isNotBlank() }?.lowercase(Locale.ROOT)
         val uid = creds.userid.ifBlank { "0" }
-        val effectiveVip = if (creds.isLoggedIn) maxOf(creds.vipType, 6) else creds.vipType
+        // Never inflate a logged-in account to VIP 6: the real store value is
+        // what the server should judge (0 stays 0).
+        val effectiveVip = kugouEffectiveVip(creds.isLoggedIn, creds.vipType)
 
         fun trackerKey(targetHash: String): String =
             KugouConceptStore.md5Hex("$targetHash$TRACKER_KEY_SALT$LITE_APPID${creds.mid}$uid")
 
-        val primaryHash = when {
-            preferLossless && cleanSq != null -> cleanSq
-            cleanHq != null -> cleanHq
-            else -> cleanHash
-        }
+        val plan = planKugouQualities(
+            preferLossless = preferLossless,
+            maxKbps = maxKbps,
+            baseHash = cleanHash,
+            sqHash = cleanSq,
+            hqHash = cleanHq,
+        )
+        if (plan.isEmpty()) return@withContext null
+        val requestedQualities = plan.map { it.apiQuality }.distinct()
 
         // 1. Primary: /v6/priv_url (Concept Edition multi-quality resolver)
-        val hashesToQuery = buildList {
-            add(primaryHash)
-            if (cleanHash != primaryHash) add(cleanHash)
-        }
+        val hashesToQuery = plan.map { it.hash }.distinct()
         var bestStream: KugouStream? = null
         for (queryHash in hashesToQuery) {
             currentCoroutineContext().ensureActive()
-            val payload = JSONObject().apply {
-                put("area_code", "1")
-                put("behavior", "play")
-                put("qualities", org.json.JSONArray(if (preferLossless) listOf("flac", "320", "128") else listOf("320", "128")))
-                put(
-                    "resource",
-                    JSONObject().apply {
-                        // v6/priv_url unmarshals album_audio_id as a JSON
-                        // string. A number makes the whole request fail with
-                        // error_code 20010 before any stream is resolved.
-                        put("album_audio_id", (albumAudioId.toLongOrNull() ?: 0L).toString())
-                        put("collect_list_id", "3")
-                        put("collect_time", System.currentTimeMillis())
-                        put("hash", queryHash)
-                        put("id", 0)
-                        put("page_id", 1)
-                        put("type", "audio")
-                    },
-                )
-                put("token", creds.token)
-                put(
-                    "tracker_param",
-                    JSONObject().apply {
-                        put("all_m", 1)
-                        put("auth", "")
-                        put("is_free_part", 0)
-                        put("key", trackerKey(queryHash))
-                        put("module_id", 0)
-                        put("need_climax", 0)
-                        put("need_xcdn", 1)
-                        put("open_time", "")
-                        put("pid", "411")
-                        put("pidversion", "3001")
-                        put("priv_vip_type", "6")
-                        put("viptoken", creds.vipToken)
-                    },
-                )
-                put("userid", uid)
-                put("vip", effectiveVip)
-            }.toString()
-
-            val privResp = executeGateway(
+            val payload = buildKugouPrivUrlPayload(
+                hash = queryHash,
+                albumAudioId = albumAudioId,
+                qualities = requestedQualities,
+                token = creds.token,
+                vipType = effectiveVip,
+                vipToken = creds.vipToken,
+                mid = creds.mid,
+                userId = uid,
+                trackerKey = trackerKey(queryHash),
+                collectTimeMs = System.currentTimeMillis(),
+            )
+            val privResp = executeGatewayResult(
                 path = "/v6/priv_url",
                 method = "POST",
                 jsonBody = payload,
                 routerHost = "tracker.kugou.com",
+                creds = creds,
             )
-            val candidate = privResp?.let { extractStreamFromPrivUrl(it, expectedDurationSec) }
+            val candidate = privResp.body?.let { parseKugouPrivStream(it, expectedDurationSec, maxKbps) }
             if (candidate != null && !candidate.isPreview) {
                 if (bestStream == null || candidate.isBetterThan(bestStream)) {
                     bestStream = candidate
                 }
-                if (bestStream.isLossless || !preferLossless) return@withContext bestStream
+                if (bestStream.isLossless || !preferLossless || maxKbps != null) {
+                    return@withContext bestStream
+                }
             }
         }
         if (bestStream != null) return@withContext bestStream
 
         // 2. Fallback: /v5/url (Concept Edition trackercdn) — strictly full-length (IsFreePart = 0!)
-        val v5Attempts = buildList {
-            if (preferLossless) {
-                add("flac" to (cleanSq ?: cleanHash))
-            }
-            add("320" to (cleanHq ?: cleanHash))
-            add("128" to cleanHash)
-        }.distinct()
-
-        for ((quality, targetHash) in v5Attempts) {
+        for (choice in plan) {
             currentCoroutineContext().ensureActive()
-            val v5Resp = executeGateway(
+            val v5Resp = executeGatewayResult(
                 path = "/v5/url",
                 method = "GET",
-                extraParams = mapOf(
-                    "album_id" to (albumId.toLongOrNull() ?: 0L).toString(),
-                    "area_code" to "1",
-                    "hash" to targetHash,
-                    "ssa_flag" to "is_fromtrack",
-                    "version" to "11430",
-                    "page_id" to "967177915",
-                    "quality" to quality,
-                    "album_audio_id" to (albumAudioId.toLongOrNull() ?: 0L).toString(),
-                    "behavior" to "play",
-                    "pid" to "411",
-                    "cmd" to "26",
-                    "pidversion" to "3001",
-                    "IsFreePart" to "0",
-                    "ppage_id" to "356753938,823673182,967485191",
-                    "cdnBackup" to "1",
-                    "module" to "",
-                    "key" to trackerKey(targetHash),
+                extraParams = buildKugouV5QueryParams(
+                    albumId = albumId,
+                    hash = choice.hash,
+                    quality = choice.apiQuality,
+                    albumAudioId = albumAudioId,
+                    trackerKey = trackerKey(choice.hash),
                 ),
                 routerHost = "trackercdn.kugou.com",
+                creds = creds,
             )
-            val candidate = v5Resp?.let { extractStreamFromV5Url(it, expectedDurationSec) }
+            val candidate = v5Resp.body?.let { parseKugouV5Stream(it, expectedDurationSec, maxKbps) }
             if (candidate != null && !candidate.isPreview) {
                 return@withContext candidate
             }
@@ -723,110 +575,6 @@ object KugouConceptClient {
     private fun KugouStream.isBetterThan(other: KugouStream): Boolean {
         if (isLossless != other.isLossless) return isLossless
         return bitrateKbps > other.bitrateKbps
-    }
-
-    private fun isKugouTrial(
-        isFreePart: Int,
-        failProcess: Int,
-        durationSec: Int,
-        fileSizeBytes: Long,
-        bitrateKbps: Int,
-        expectedDurationSec: Int,
-    ): Boolean {
-        if (isFreePart == 1) return true
-        if (failProcess == 4 || failProcess == 12) return true
-        if (expectedDurationSec >= 75) {
-            if (durationSec in 1..48) return true
-            if (expectedDurationSec >= 110 && durationSec in 1..65) return true
-            if (durationSec > 0 && durationSec < (expectedDurationSec * 55) / 100) return true
-            if (fileSizeBytes > 0L) {
-                val floorKbps = maxOf(64, (bitrateKbps.coerceAtLeast(128) * 55) / 100)
-                val mostSec = fileSizeBytes * 8.0 / (floorKbps * 1000.0)
-                if (mostSec < expectedDurationSec - 15.0) return true
-            }
-        } else if (durationSec in 26..36 && fileSizeBytes in 1L..700_000L) {
-            return true
-        }
-        return false
-    }
-
-    private fun extractStreamFromPrivUrl(body: String, expectedDurationSec: Int): KugouStream? {
-        val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
-        val dataArr = root.optJSONArray("data") ?: return null
-        val candidates = mutableListOf<KugouStream>()
-        for (i in 0 until dataArr.length()) {
-            val item = dataArr.optJSONObject(i) ?: continue
-            if (item.optInt("status", 1) == 0) continue
-            val info = item.optJSONObject("info") ?: item
-            if (info.optString("tracker_type").lowercase(Locale.ROOT) in setOf("part", "preview")) continue
-            val urls = info.optJSONArray("tracker_url") ?: item.optJSONArray("url") ?: continue
-            val url = (0 until urls.length()).mapNotNull { urls.optString(it).takeIf { u -> u.startsWith("http") } }
-                .firstOrNull()
-                ?: continue
-            val isFreePart = maxOf(
-                item.optInt("is_free_part", 0),
-                info.optInt("is_free_part", 0),
-                item.optInt("free_part", 0),
-                info.optInt("free_part", 0),
-            )
-            val failProcess = maxOf(item.optInt("fail_process", 0), info.optInt("fail_process", 0))
-            val rawDuration = info.optInt("duration", item.optInt("duration", info.optInt("timelength", 0)))
-            val durationSec = if (rawDuration > 3600) rawDuration / 1000 else rawDuration
-            val fileSize = maxOf(
-                info.optLong("filesize", 0L),
-                info.optLong("fileSize", 0L),
-                item.optLong("filesize", 0L),
-            )
-            val ext = info.optString("extname", item.optString("extName", "mp3")).lowercase(Locale.ROOT)
-            val rawBr = info.optInt("bitrate", item.optInt("bitRate", 128))
-            val br = if (rawBr > 10_000) rawBr / 1000 else rawBr
-            if (isKugouTrial(isFreePart, failProcess, durationSec, fileSize, br, expectedDurationSec)) {
-                continue
-            }
-            val lossless = ext == "flac" || br >= 700
-            candidates += KugouStream(
-                url = url,
-                bitrateKbps = br,
-                codec = ext,
-                isLossless = lossless,
-                durationSec = durationSec,
-                fileSizeBytes = fileSize,
-                isPreview = false,
-            )
-        }
-        return candidates.sortedWith(
-            compareByDescending<KugouStream> { it.isLossless }.thenByDescending { it.bitrateKbps },
-        ).firstOrNull()
-    }
-
-    private fun extractStreamFromV5Url(body: String, expectedDurationSec: Int): KugouStream? {
-        val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
-        if (root.optInt("status", 1) != 1) return null
-        val urls = root.optJSONArray("url") ?: return null
-        val url = (0 until urls.length()).mapNotNull { urls.optString(it).takeIf { u -> u.startsWith("http") } }
-            .firstOrNull()
-            ?: return null
-        val isFreePart = maxOf(root.optInt("is_free_part", 0), root.optInt("free_part", 0))
-        val failProcess = root.optInt("fail_process", 0)
-        // v5/url reports timeLength in seconds even for tracks longer than an
-        // hour; only v6/priv_url reports milliseconds.
-        val durationSec = root.optInt("timeLength", root.optInt("duration", 0))
-        val fileSize = maxOf(root.optLong("fileSize", 0L), root.optLong("filesize", 0L))
-        val ext = root.optString("extName", "mp3").lowercase(Locale.ROOT)
-        val rawBr = root.optInt("bitRate", 128_000)
-        val br = if (rawBr > 10_000) rawBr / 1000 else rawBr
-        if (isKugouTrial(isFreePart, failProcess, durationSec, fileSize, br, expectedDurationSec)) {
-            return null
-        }
-        return KugouStream(
-            url = url,
-            bitrateKbps = br,
-            codec = ext,
-            isLossless = ext == "flac" || br >= 700,
-            durationSec = durationSec,
-            fileSizeBytes = fileSize,
-            isPreview = false,
-        )
     }
 
     /** Creates a Kugou QR login session. Returns pair(qrcodeKey, qrUrl). */
@@ -891,7 +639,17 @@ object KugouConceptClient {
         if (status == 4) {
             val token = data.optString("token").trim()
             val userid = data.optString("userid").trim()
-            val nickname = data.optString("nickname").trim().ifBlank { "酷狗概念版用户" }
+            // Do not invent a placeholder nickname: saveLogin keeps the stored
+            // name for the same account, and a brand-new account without one
+            // stays blank (the dialog falls back to "已登录").
+            val rawNickname = data.optString("nickname").trim()
+            val stateBeforeSave = KugouConceptStore.state.value
+            val nickname = kugouQrNickname(
+                rawNickname = rawNickname,
+                existingUserid = stateBeforeSave.userid,
+                existingNickname = stateBeforeSave.nickname,
+                newUserid = userid,
+            )
             val dfid = data.optString("dfid").trim().ifBlank { KugouConceptStore.state.value.dfid }
             val vipType = data.optInt("vip_type", 0)
             val vipToken = data.optString("vip_token").trim()
@@ -900,120 +658,193 @@ object KugouConceptClient {
                     token = token,
                     userid = userid,
                     dfid = dfid,
-                    nickname = nickname,
+                    nickname = rawNickname,
                     vipType = vipType,
                     vipToken = vipToken,
                 )
-                return@withContext 4 to nickname
+                return@withContext 4 to nickname.ifBlank { null }
             }
             return@withContext -2 to null
         }
         status to null
     }
 
-    data class KugouUserPlaylist(
-        val id: String,
-        val globalCollectionId: String,
-        val name: String,
-        val coverUrl: String?,
-        val count: Int,
-        val isLikeList: Boolean = false,
-    )
-
-    /** Fetches the logged-in Kugou user's own playlists & "我喜欢". */
-    suspend fun getUserPlaylists(): List<KugouUserPlaylist> = withContext(Dispatchers.IO) {
-        ensureFreshLoginToken()
-        val creds = KugouConceptStore.state.value
-        if (!creds.isLoggedIn) return@withContext emptyList()
-        val payload = JSONObject().apply {
-            put("userid", creds.userid.toLongOrNull() ?: 0L)
-            put("token", creds.token)
-            put("total_ver", 979)
-            put("type", 2)
-            put("page", 1)
-            put("pagesize", 50)
-        }.toString()
-        val body = executeGateway(
-            path = "/v7/get_all_list",
-            method = "POST",
-            jsonBody = payload,
-            routerHost = "cloudlist.service.kugou.com",
-        ) ?: return@withContext emptyList()
-        val info = runCatching { JSONObject(body).optJSONObject("data")?.optJSONArray("info") }.getOrNull()
-            ?: return@withContext emptyList()
-        buildList {
-            for (i in 0 until info.length()) {
-                val obj = info.optJSONObject(i) ?: continue
-                val gcid = obj.optString("list_create_gid").ifBlank { obj.optString("global_collection_id") }
-                val name = obj.optString("name").trim()
-                val listId = obj.optString("listid").ifBlank { obj.optString("id") }
-                if (name.isBlank() || (gcid.isBlank() && listId.isBlank())) continue
-                val pic = normalizeCoverUrl(obj.optString("pic").ifBlank { obj.optString("img") })
-                add(
-                    KugouUserPlaylist(
-                        id = listId,
-                        globalCollectionId = gcid.ifBlank { listId },
-                        name = name,
-                        coverUrl = pic,
-                        count = obj.optInt("count", 0),
-                        isLikeList = name == "我喜欢" || obj.optInt("type", 0) == 1,
-                    ),
-                )
+    private fun cachePlaylists(creds: KugouConceptStore.Credentials, playlists: List<KugouUserPlaylist>) {
+        playlists.forEach { playlist ->
+            if (playlist.id.isNotBlank()) playlistCache["${creds.userid}|${playlist.id}"] = playlist
+            if (playlist.globalCollectionId.isNotBlank()) {
+                playlistCache["${creds.userid}|${playlist.globalCollectionId}"] = playlist
             }
         }
     }
 
-    /** Fetches tracks inside a Kugou user playlist by `globalCollectionId`. */
-    suspend fun getUserPlaylistTracks(globalCollectionId: String, limit: Int = 60): List<KugouTrack> =
+    private fun cachedPlaylist(creds: KugouConceptStore.Credentials, identifier: String): KugouUserPlaylist? =
+        playlistCache["${creds.userid}|$identifier"]
+
+    /**
+     * Fetches the user's own playlists. The body follows
+     * `module/user_playlist.js` (userid/token/total_ver/type/page/pagesize) and
+     * the query carries the reference `plat=1` alongside userid/token, routed
+     * through the cloudlist service.
+     */
+    private suspend fun fetchUserPlaylists(
+        creds: KugouConceptStore.Credentials,
+    ): KugouResult<List<KugouUserPlaylist>> {
+        val result = executeGatewayResult(
+            path = "/v7/get_all_list",
+            method = "POST",
+            extraParams = mapOf(
+                "plat" to "1",
+                "userid" to creds.userid,
+                "token" to creds.token,
+            ),
+            jsonBody = buildKugouUserPlaylistPayload(creds.userid, creds.token, 1, 50),
+            routerHost = KUGOU_PLAYLIST_ROUTER,
+            creds = creds,
+        )
+        if (!result.isSuccess) return KugouResult.Failed(result)
+        val playlists = parseKugouUserPlaylists(result.body.orEmpty())
+        val outcome = kugouPlaylistOutcome(result, playlists, "账号下没有歌单")
+        if (outcome is KugouResult.Success) cachePlaylists(creds, outcome.data)
+        return outcome
+    }
+
+    /**
+     * Structured user-playlist fetch: [KugouResult.NotLoggedIn],
+     * [KugouResult.Failed] and [KugouResult.Empty] are distinct instead of all
+     * collapsing into an empty list.
+     */
+    suspend fun getUserPlaylistsResult(): KugouResult<List<KugouUserPlaylist>> =
         withContext(Dispatchers.IO) {
             ensureFreshLoginToken()
             val creds = KugouConceptStore.state.value
-            if (!creds.isLoggedIn || globalCollectionId.isBlank()) return@withContext emptyList()
-            val payload = JSONObject().apply {
-                put("userid", creds.userid.toLongOrNull() ?: 0L)
-                put("token", creds.token)
-                put("global_collection_id", globalCollectionId)
-                put("page", 1)
-                put("pagesize", limit.coerceIn(1, 100))
-                put("need_sort", 1)
-                put("module", "CloudMusic")
-            }.toString()
-            val body = executeGateway(
-                path = "/v4/get_list_all_file",
-                method = "POST",
-                jsonBody = payload,
-                routerHost = "cloudlist.service.kugou.com",
-            ) ?: return@withContext emptyList()
-            val arr = runCatching { JSONObject(body).optJSONObject("data")?.optJSONArray("info") }.getOrNull()
-                ?: return@withContext emptyList()
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val hash = obj.optString("hash").trim()
-                    if (hash.isBlank()) continue
-                    val fullName = obj.optString("name").trim()
-                    val parts = fullName.split(" - ", limit = 2)
-                    val artist = if (parts.size == 2) parts[0].trim() else "未知歌手"
-                    val title = if (parts.size == 2) parts[1].trim() else fullName
-                    if (title.isBlank()) continue
-                    val cover = normalizeCoverUrl(
-                        obj.optString("cover").ifBlank { obj.optString("trans_param") },
-                    )
-                    add(
-                        KugouTrack(
-                            hash = hash,
-                            albumId = obj.optString("album_id", "0"),
-                            albumAudioId = obj.optString("mixsongid", "0"),
-                            title = title,
-                            artist = artist,
-                            album = obj.optString("albuminfo").takeIf { it.isNotBlank() && !it.startsWith("{") },
-                            durationSec = obj.optInt("timelen", 0) / 1000,
-                            coverUrl = cover,
-                        ),
-                    )
+            if (!creds.isLoggedIn) return@withContext KugouResult.NotLoggedIn
+            fetchUserPlaylists(creds)
+        }
+
+    /** Fetches the logged-in Kugou user's own playlists & "我喜欢". */
+    suspend fun getUserPlaylists(): List<KugouUserPlaylist> {
+        return when (val result = getUserPlaylistsResult()) {
+            is KugouResult.Success -> result.data
+            KugouResult.NotLoggedIn -> emptyList()
+            is KugouResult.Failed -> {
+                DebugLog.w("KugouPlaylist", "getUserPlaylists failed: ${result.error.describe()}")
+                emptyList()
+            }
+            is KugouResult.Empty -> emptyList()
+        }
+    }
+
+    /**
+     * Fetches tracks inside a Kugou user playlist.
+     *
+     * Callers may pass either a provider-native `listid` (numeric) or a
+     * `global_collection_id` (`collection_...`). The newer
+     * `/v4/get_list_all_file_v3` endpoint requires `listid`, so a global id is
+     * mapped through the cached/newly fetched playlist list. The previous
+     * `/v4/get_list_all_file` (global_collection_id) stays as a compatibility
+     * fallback when v3 fails or yields no rows.
+     */
+    suspend fun getUserPlaylistTracksResult(
+        globalCollectionId: String,
+        limit: Int = 60,
+    ): KugouResult<List<KugouTrack>> = withContext(Dispatchers.IO) {
+        ensureFreshLoginToken()
+        val creds = KugouConceptStore.state.value
+        if (!creds.isLoggedIn) return@withContext KugouResult.NotLoggedIn
+        val cleanId = globalCollectionId.trim()
+        if (cleanId.isBlank()) return@withContext KugouResult.Empty("歌单标识为空")
+        val pageSize = limit.coerceIn(1, 100)
+
+        var entry = cachedPlaylist(creds, cleanId)
+        var listId = entry?.id?.takeIf { it.isNotBlank() }
+            ?: cleanId.takeIf { it.toLongOrNull() != null }
+        var fetchFailure: KugouGatewayResult? = null
+        if (listId == null) {
+            when (val fetched = fetchUserPlaylists(creds)) {
+                is KugouResult.Success -> {
+                    val found = fetched.data.firstOrNull {
+                        it.globalCollectionId == cleanId || it.id == cleanId
+                    }
+                    if (found != null) {
+                        entry = found
+                        listId = found.id
+                    }
                 }
+                is KugouResult.Failed -> fetchFailure = fetched.error
+                else -> Unit
             }
         }
+
+        var v3Outcome: KugouResult<List<KugouTrack>>? = null
+        if (listId != null) {
+            val result = executeGatewayResult(
+                path = "/v4/get_list_all_file_v3",
+                method = "POST",
+                jsonBody = buildKugouPlaylistTracksV3Payload(
+                    listId = listId,
+                    userId = creds.userid,
+                    token = creds.token,
+                    page = 1,
+                    pageSize = pageSize,
+                    type = entry?.type ?: 0,
+                ),
+                routerHost = KUGOU_PLAYLIST_ROUTER,
+                creds = creds,
+            )
+            val tracks = parseKugouPlaylistTracks(result.body.orEmpty())
+            v3Outcome = kugouPlaylistOutcome(result, tracks, "歌单为空")
+            val succeeded = v3Outcome
+            if (succeeded is KugouResult.Success) return@withContext succeeded
+        }
+
+        // Compatibility fallback: the old endpoint keys on global_collection_id.
+        val gcid = entry?.globalCollectionId?.takeIf { it.isNotBlank() }
+            ?: cleanId.takeIf { it.toLongOrNull() == null }
+        if (!gcid.isNullOrBlank()) {
+            val legacyResult = executeGatewayResult(
+                path = "/v4/get_list_all_file",
+                method = "POST",
+                jsonBody = buildKugouPlaylistTracksLegacyPayload(
+                    globalCollectionId = gcid,
+                    userId = creds.userid,
+                    token = creds.token,
+                    page = 1,
+                    pageSize = pageSize,
+                ),
+                routerHost = KUGOU_PLAYLIST_ROUTER,
+                creds = creds,
+            )
+            val legacyTracks = parseKugouPlaylistTracks(legacyResult.body.orEmpty())
+            val legacyOutcome = kugouPlaylistOutcome(legacyResult, legacyTracks, "歌单为空")
+            if (legacyOutcome is KugouResult.Success) return@withContext legacyOutcome
+            // Prefer the v3 answer when it was a successful empty response or
+            // failed; otherwise report the legacy result.
+            val primary = v3Outcome
+            if (primary is KugouResult.Empty || primary is KugouResult.Failed) {
+                return@withContext primary
+            }
+            return@withContext legacyOutcome
+        }
+        when (val outcome = v3Outcome) {
+            is KugouResult.Success, is KugouResult.Failed, is KugouResult.Empty -> outcome
+            null -> fetchFailure?.let { KugouResult.Failed(it) }
+                ?: KugouResult.Empty("未找到歌单或歌单为空")
+        }
+    }
+
+    /** Legacy list-returning API; failures are logged and yield an empty list. */
+    suspend fun getUserPlaylistTracks(globalCollectionId: String, limit: Int = 60): List<KugouTrack> {
+        return when (val result = getUserPlaylistTracksResult(globalCollectionId, limit)) {
+            is KugouResult.Success -> result.data
+            KugouResult.NotLoggedIn -> emptyList()
+            is KugouResult.Failed -> {
+                DebugLog.w("KugouPlaylist", "getUserPlaylistTracks failed: ${result.error.describe()}")
+                emptyList()
+            }
+            is KugouResult.Empty -> emptyList()
+        }
+    }
 
     private fun randomLowerKey(length: Int = 16): String {
         val alphabet = "1234567890abcdefghijklmnopqrstuvwxyz"
@@ -1073,8 +904,7 @@ object KugouConceptClient {
     }.getOrNull()
 
     private fun tokenRefreshDue(creds: KugouConceptStore.Credentials): Boolean {
-        val last = creds.lastTokenRefresh
-        return last <= 0L || System.currentTimeMillis() - last >= TOKEN_REFRESH_INTERVAL_MS
+        return kugouTokenRefreshDue(creds.lastTokenRefresh, System.currentTimeMillis())
     }
 
     /**
@@ -1083,8 +913,17 @@ object KugouConceptClient {
      * Upstream serves this one endpoint over plain HTTP, so the manifest's
      * network security config allows cleartext only for this host.
      */
-    suspend fun refreshLoginToken(): KugouTokenRefreshResult = withContext(Dispatchers.IO) {
-        val creds = KugouConceptStore.state.value
+    suspend fun refreshLoginToken(): KugouTokenRefreshResult =
+        tokenRefreshMutex.withLock { refreshLoginTokenLocked(KugouConceptStore.state.value) }
+
+    /**
+     * Single-flight refresh bound to the credentials it started with: a
+     * response that arrives after logout/account switch is discarded instead
+     * of writing the old token back.
+     */
+    private suspend fun refreshLoginTokenLocked(
+        creds: KugouConceptStore.Credentials,
+    ): KugouTokenRefreshResult = withContext(Dispatchers.IO) {
         if (!creds.isLoggedIn) {
             return@withContext KugouTokenRefreshResult(false, "未登录酷狗概念版")
         }
@@ -1118,29 +957,44 @@ object KugouConceptClient {
             put("userid", creds.userid)
             put("clienttime_ms", now)
         }.toString()
-        val body = executeGateway(
+        val result = executeGatewayResult(
             baseUrl = LOGIN_USER_BASE,
             path = LOGIN_TOKEN_PATH,
             method = "POST",
             jsonBody = payload,
             routerHost = "login.user.kugou.com",
-        ) ?: return@withContext KugouTokenRefreshResult(false, "登录刷新请求失败")
+            creds = creds,
+        )
+        val body = result.body
+        if (body.isNullOrBlank()) {
+            val suffix = result.httpStatus?.let { "（HTTP $it）" }.orEmpty()
+            return@withContext KugouTokenRefreshResult(false, "登录刷新请求失败$suffix")
+        }
         val root = runCatching { JSONObject(body) }.getOrNull()
             ?: return@withContext KugouTokenRefreshResult(false, "登录刷新响应解析失败")
         if (root.optInt("status", 0) != 1) {
-            val code = root.optInt("error_code", root.optInt("status", 0))
+            val code = root.optInt("error_code", 0).takeIf { it != 0 }
+                ?: root.optInt("errcode", 0).takeIf { it != 0 }
+                ?: result.errorCode?.takeIf { it != 0 }
+                ?: root.optInt("status", 0)
             val msg = root.optString("error_msg").ifBlank { root.optString("msg") }
+            val authInvalid = code == 20017 || code == 20018 || result.authInvalid
             return@withContext KugouTokenRefreshResult(
                 false,
-                "登录令牌刷新失败（$code）" + if (msg.isNotBlank()) "：$msg" else "",
+                "登录令牌刷新失败（$code）" +
+                    (if (msg.isNotBlank()) "：$msg" else "") +
+                    (if (authInvalid) "，请重新登录" else ""),
+                authInvalid,
             )
         }
         val data = root.optJSONObject("data")
             ?: return@withContext KugouTokenRefreshResult(false, "登录刷新未返回账号信息")
         var token = data.optString("token").trim()
         var userid = data.optString("userid").trim().ifBlank { creds.userid }
-        var vipType = data.optInt("vip_type", 0)
-        var vipToken = data.optString("vip_token").trim()
+        // null = field absent (keep the old value); explicit 0/"" clears an
+        // expired VIP state after a refresh.
+        var vipType: Int? = if (data.has("vip_type")) data.optInt("vip_type", 0) else null
+        var vipToken: String? = if (data.has("vip_token")) data.optString("vip_token").trim() else null
         val secu = data.optString("secu_params").trim()
         if (secu.isNotBlank()) {
             val decrypted = aesDecryptWithGeneratedKey(secu, paramsKey)
@@ -1149,11 +1003,10 @@ object KugouConceptClient {
                 if (secuJson != null) {
                     token = secuJson.optString("token").trim().ifBlank { token }
                     userid = secuJson.optString("userid").trim().ifBlank { userid }
-                    if (secuJson.optInt("vip_type", 0) > 0) vipType = secuJson.optInt("vip_type", 0)
-                    secuJson.optString("vip_token").trim()
-                        .takeIf { it.isNotBlank() }
-                        ?.let { vipToken = it }
-                } else if (token.isBlank() && decrypted.isNotBlank()) {
+                    if (secuJson.has("vip_type")) vipType = secuJson.optInt("vip_type", 0)
+                    if (secuJson.has("vip_token")) vipToken = secuJson.optString("vip_token").trim()
+                } else if (decrypted.isNotBlank()) {
+                    // Reference: plain-text secu_params replaces data.token.
                     token = decrypted
                 }
             }
@@ -1161,21 +1014,37 @@ object KugouConceptClient {
         if (token.isBlank()) {
             return@withContext KugouTokenRefreshResult(false, "登录刷新未返回新令牌")
         }
-        KugouConceptStore.applyTokenRefresh(token, userid, vipType, vipToken)
+        val current = KugouConceptStore.state.value
+        if (!current.isLoggedIn || current.userid != creds.userid || current.token != creds.token) {
+            return@withContext KugouTokenRefreshResult(false, "登录状态已变化，已丢弃刷新结果")
+        }
+        KugouConceptStore.applyTokenRefresh(
+            token = token,
+            userid = userid,
+            vipType = vipType ?: 0,
+            vipToken = vipToken.orEmpty(),
+            vipTypePresent = vipType != null,
+            vipTokenPresent = vipToken != null,
+        )
         KugouTokenRefreshResult(true, "登录令牌已刷新")
-    }
-
-    private suspend fun refreshLoginTokenIfDue(): KugouTokenRefreshResult? {
-        val creds = KugouConceptStore.state.value
-        if (!creds.isLoggedIn || !tokenRefreshDue(creds)) return null
-        return refreshLoginToken()
     }
 
     /**
      * Keeps the Kugou token fresh before source requests. This is intentionally
-     * independent of whether daily auto check-in is enabled.
+     * independent of whether daily auto check-in is enabled. Concurrent callers
+     * share one refresh instead of rotating the token twice.
      */
-    suspend fun ensureFreshLoginToken(): KugouTokenRefreshResult? = refreshLoginTokenIfDue()
+    suspend fun ensureFreshLoginToken(force: Boolean = false): KugouTokenRefreshResult? {
+        val snapshot = KugouConceptStore.state.value
+        if (!snapshot.isLoggedIn) return null
+        if (!force && !tokenRefreshDue(snapshot)) return null
+        return tokenRefreshMutex.withLock {
+            val current = KugouConceptStore.state.value
+            if (!current.isLoggedIn) return@withLock null
+            if (!force && !tokenRefreshDue(current)) return@withLock null
+            refreshLoginTokenLocked(current)
+        }
+    }
 
     /**
      * Kugou Concept Edition daily VIP claim, following develop202/kgcheckin:
@@ -1198,19 +1067,27 @@ object KugouConceptClient {
         }
 
         val notes = mutableListOf<String>()
-        refreshLoginTokenIfDue()?.let { refresh ->
+        ensureFreshLoginToken()?.let { refresh ->
+            if (refresh.authInvalid) {
+                KugouConceptStore.recordFailure(refresh.message)
+                return@withContext KugouCheckInResult(false, refresh.message, today)
+            }
             if (!refresh.success) notes += refresh.message
         }
         val creds = KugouConceptStore.state.value
+        if (!creds.isLoggedIn) {
+            return@withContext KugouCheckInResult(false, "未登录酷狗概念版（请先粘贴 Cookie 或扫码登录）", today)
+        }
 
-        val listenResp = executeGateway(
+        val listenResp = executeGatewayResult(
             path = "/youth/v2/report/listen_song",
             method = "POST",
             extraParams = mapOf("clientver" to "10566"),
             jsonBody = JSONObject().apply { put("mixsongid", 666075191L) }.toString(),
             userAgent = LISTEN_REPORT_UA,
+            creds = creds,
         )
-        val listen = parseKugouReward(listenResp)
+        val listen = parseKugouRewardResult(listenResp)
         val listenOk = listen.status == 1 || listen.code == 130012
         notes += when {
             listen.status == 1 -> "听歌VIP 已领取"
@@ -1223,8 +1100,11 @@ object KugouConceptClient {
         var adFailure: String? = null
         for (i in 1..8) {
             currentCoroutineContext().ensureActive()
+            if (!sameAccount(creds)) {
+                return@withContext KugouCheckInResult(false, "登录账号已变化，已中止本次签到", today)
+            }
             val now = System.currentTimeMillis()
-            val adResp = executeGateway(
+            val adResp = executeGatewayResult(
                 path = "/youth/v1/ad/play_report",
                 method = "POST",
                 jsonBody = JSONObject().apply {
@@ -1232,8 +1112,9 @@ object KugouConceptClient {
                     put("play_start", now - 30_000L)
                     put("play_end", now)
                 }.toString(),
+                creds = creds,
             )
-            val ad = parseKugouReward(adResp)
+            val ad = parseKugouRewardResult(adResp)
             when {
                 ad.status == 1 -> {
                     adCount++
@@ -1249,14 +1130,17 @@ object KugouConceptClient {
                 }
             }
         }
-        if (adExhausted && adCount == 0) notes += "今日广告VIP次数已用光"
-        else if (adCount > 0) notes += "广告VIP 已领取 $adCount/8"
+        when {
+            adExhausted && adCount == 0 -> notes += "今日广告VIP次数已用光"
+            adExhausted -> notes += "广告VIP 已领取 $adCount/8（今日次数已用光）"
+            adCount > 0 -> notes += "广告VIP 已领取 $adCount/8"
+        }
         adFailure?.let { notes += it }
 
         // Read the real union-VIP state. Only a confirmed VIP keeps a non-zero
         // vipType; an expired account must not stay "VIP".
         var resolvedVipType = creds.vipType
-        val vipResp = executeGateway(
+        val vipResp = executeGatewayResult(
             baseUrl = "https://kugouvip.kugou.com",
             path = "/v1/get_union_vip",
             method = "GET",
@@ -1265,8 +1149,9 @@ object KugouConceptClient {
                 "opt_product_types" to "dvip,qvip",
                 "product_type" to "svip",
             ),
+            creds = creds,
         )
-        vipResp?.let { resp ->
+        vipResp.body?.takeIf { vipResp.isSuccess }?.let { resp ->
             val root = runCatching { JSONObject(resp) }.getOrNull()
             val data = root?.optJSONObject("data")
             if (data != null) {
@@ -1297,9 +1182,11 @@ object KugouConceptClient {
         // listen/network failure retryable.
         // A partial success followed by an ad error must stay retryable;
         // otherwise today's remaining quota is silently lost.
-        val adsOk = adFailure == null && (adCount > 0 || adExhausted)
-        val allDone = listenOk && adsOk
+        val allDone = kugouIsDailyVipComplete(listenOk, adCount, adExhausted, adFailure)
         val summary = notes.joinToString(" · ").ifBlank { "已完成签到请求" }
+        if (!sameAccount(creds)) {
+            return@withContext KugouCheckInResult(false, "登录账号已变化，已丢弃本次签到结果", today)
+        }
         if (allDone) {
             KugouConceptStore.recordCheckIn(today, summary, resolvedVipType)
         } else {
@@ -1313,23 +1200,37 @@ object KugouConceptClient {
         }
     }
 
-    private data class KugouRewardResponse(
-        val status: Int,
-        val code: Int,
-        val message: String,
-    ) {
-        fun errorSuffix(): String =
-            "（${if (code != 0) code else status}）" + if (message.isNotBlank()) "：$message" else ""
-    }
+    /**
+     * Verifies a token/userid pair against Kugou before it is saved.
+     *
+     * Uses the authenticated `/v1/user_verify` endpoint with the same Android
+     * signature as the rest of the client. The supplied pair is sent in a
+     * request-local snapshot; the store is not modified. Tokens never appear
+     * in the gateway log line.
+     */
+    suspend fun verifyLogin(token: String, userid: String): KugouLoginVerification =
+        withContext(Dispatchers.IO) {
+            val cleanToken = token.trim()
+            val cleanUid = userid.trim()
+            if (cleanToken.isBlank() || cleanUid.isBlank() || cleanUid == "0") {
+                return@withContext KugouLoginVerification.Invalid(0, "缺少 token 或 userid")
+            }
+            val current = KugouConceptStore.state.value
+            val creds = current.copy(token = cleanToken, userid = cleanUid)
+            val result = executeGatewayResult(
+                path = "/v1/user_verify",
+                method = "GET",
+                extraParams = mapOf("module_id" to "51"),
+                routerHost = "trackercdngz.kugou.com",
+                creds = creds,
+            )
+            parseKugouLoginVerification(result, expectedUserid = cleanUid)
+        }
 
-    private fun parseKugouReward(body: String?): KugouRewardResponse {
-        if (body == null) return KugouRewardResponse(0, -1, "请求未返回")
-        val json = runCatching { JSONObject(body) }.getOrNull()
-            ?: return KugouRewardResponse(0, -1, "响应解析失败")
-        return KugouRewardResponse(
-            status = json.optInt("status", 0),
-            code = json.optInt("error_code", 0),
-            message = json.optString("error_msg").ifBlank { json.optString("status_msg") },
-        )
+    /** Verifies the credentials currently in [KugouConceptStore]. */
+    suspend fun verifyCurrentLogin(): KugouLoginVerification {
+        val creds = KugouConceptStore.state.value
+        if (!creds.isLoggedIn) return KugouLoginVerification.Invalid(0, "未登录酷狗概念版")
+        return verifyLogin(creds.token, creds.userid)
     }
 }

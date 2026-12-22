@@ -5,6 +5,8 @@ import com.music.nightingale.data.DomesticMusicDelegate
 import com.music.nightingale.data.LocalMediaRepository
 import com.music.nightingale.data.YtMusicRepository
 import com.music.nightingale.data.booming.BoomingSmartPlaylists
+import com.music.nightingale.data.domestic.SodaMusicClient
+import com.music.nightingale.data.domestic.SodaMusicStore
 import com.music.nightingale.data.innertube.InnertubeParser
 import com.music.nightingale.data.model.ArtistPage
 import com.music.nightingale.data.model.BrowseItem
@@ -57,6 +59,11 @@ class DomesticMusicBackend(
         SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.KUGOU_CONCEPT && it.enabled }?.id
             ?: SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.KUGOU_CONCEPT }?.id
             ?: "kugou_concept"
+
+    private fun sodaConfigId(): String =
+        SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.QISHUI && it.enabled }?.id
+            ?: SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.QISHUI }?.id
+            ?: "qishui"
 
     override suspend fun home(): HomeFeed {
         val shelves = MultiSourceFeedRepository.buildHomeShelves(appContext)
@@ -473,6 +480,26 @@ class DomesticMusicBackend(
                         ),
                     )
                 }
+                browseId.startsWith("$PREFIX_SODA_PLAYLIST:") -> {
+                    val playlistId = browseId.removePrefix("$PREFIX_SODA_PLAYLIST:")
+                    val sodaCfg = sodaConfigId()
+                    val result = withTimeoutOrNull(9_000L) {
+                        SodaMusicClient.getPlaylistTracks(playlistId, limit = 80)
+                    }
+                    val songs = result?.tracks.orEmpty()
+                        .map { with(com.music.nightingale.data.sources.SodaMusicSource.Companion) { it.toSong(sodaCfg) } }
+                    val error = result?.error?.takeIf { it.isNotBlank() && songs.isEmpty() }
+                    YtMusicRepository.SongPage(
+                        songs = songs,
+                        continuation = null,
+                        header = InnertubeParser.BrowseHeader(
+                            title = result?.title?.takeIf { it.isNotBlank() } ?: "汽水歌单",
+                            subtitle = error ?: "共 ${songs.size} 首",
+                            thumbnailUrl = songs.firstOrNull()?.thumbnailUrl,
+                        ),
+                        description = error,
+                    )
+                }
                 browseId.startsWith("$PREFIX_BILI_FAV:") -> {
                     val mediaId = browseId.removePrefix("$PREFIX_BILI_FAV:").toLongOrNull() ?: 0L
                     val bCfg = biliConfigId()
@@ -546,6 +573,7 @@ class DomesticMusicBackend(
         if (pid.startsWith("$PREFIX_ARTIST:") ||
             pid.startsWith("$PREFIX_PLAYLIST:") ||
             pid.startsWith("$PREFIX_KUGOU_PLAYLIST:") ||
+            pid.startsWith("$PREFIX_SODA_PLAYLIST:") ||
             pid.startsWith("$PREFIX_BILI_FAV:")
         ) {
             val songs = browseSongs(pid).songs
@@ -619,7 +647,10 @@ class DomesticMusicBackend(
             withTimeoutOrNull(7_000L) {
                 val likePl = com.music.nightingale.data.domestic.KugouConceptClient.getUserPlaylists()
                     .firstOrNull { it.isLikeList } ?: return@withTimeoutOrNull emptyList()
-                com.music.nightingale.data.domestic.KugouConceptClient.getUserPlaylistTracks(likePl.globalCollectionId, 60)
+                com.music.nightingale.data.domestic.KugouConceptClient.getUserPlaylistTracks(
+                    likePl.id.takeIf { it.isNotBlank() } ?: likePl.globalCollectionId,
+                    60,
+                )
                     .map { with(com.music.nightingale.data.sources.KugouConceptSource.Companion) { it.toSong(kCfg) } }
             }.orEmpty()
         }
@@ -640,7 +671,7 @@ class DomesticMusicBackend(
             emptyList()
         }
 
-        val (neteasePlaylists, kugouPlaylists, biliFolders) = coroutineScope {
+        val ((neteasePlaylists, kugouPlaylists, sodaPlaylists), biliFolders) = coroutineScope {
             val nDef = async {
                 if (!NeteaseCookieStore.isLoggedIn) return@async emptyList()
                 withTimeoutOrNull(7_000L) {
@@ -654,13 +685,22 @@ class DomesticMusicBackend(
                     com.music.nightingale.data.domestic.KugouConceptClient.getUserPlaylists()
                 }.orEmpty()
             }
+            val sDef = async {
+                if (!SodaMusicStore.isLoggedIn) return@async emptyList()
+                withTimeoutOrNull(7_000L) {
+                    SodaMusicClient.getUserPlaylists().playlists
+                }.orEmpty()
+            }
             val bDef = async {
                 if (!BiliCookieStore.isLoggedIn) return@async emptyList()
                 withTimeoutOrNull(7_000L) {
                     BiliClient.getUserFavFolders()
                 }.orEmpty()
             }
-            Triple(nDef.await(), kDef.await(), bDef.await())
+            kotlin.Pair(
+                Triple(nDef.await(), kDef.await(), sDef.await()),
+                bDef.await(),
+            )
         }
 
         // Load liked songs from logged-in Netease "我喜欢的音乐" + local favorites
@@ -705,7 +745,18 @@ class DomesticMusicBackend(
                         subtitle = "酷狗概念版 · ${pl.count} 首",
                         thumbnailUrl = pl.coverUrl,
                         videoId = null,
-                        browseId = "$PREFIX_KUGOU_PLAYLIST:${pl.globalCollectionId}",
+                        browseId = "$PREFIX_KUGOU_PLAYLIST:${pl.id.takeIf { it.isNotBlank() } ?: pl.globalCollectionId}",
+                    ),
+                )
+            }
+            sodaPlaylists.forEach { pl ->
+                add(
+                    ShelfItem(
+                        title = pl.name,
+                        subtitle = "汽水音乐 · ${pl.trackCount} 首",
+                        thumbnailUrl = pl.coverUrl,
+                        videoId = null,
+                        browseId = "$PREFIX_SODA_PLAYLIST:${pl.id}",
                     ),
                 )
             }
@@ -831,6 +882,7 @@ class DomesticMusicBackend(
     companion object {
         const val PREFIX_PLAYLIST = "cn_pl"
         const val PREFIX_KUGOU_PLAYLIST = "kugou_pl"
+        const val PREFIX_SODA_PLAYLIST = "soda_pl"
         const val PREFIX_BILI_FAV = "bili_fav"
         const val PREFIX_RADIO = "cn_radio"
         const val PREFIX_MOOD = "cn_mood"

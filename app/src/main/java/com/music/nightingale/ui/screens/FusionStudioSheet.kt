@@ -358,7 +358,7 @@ private fun SourcesAndLyricsTab() {
             text = if (kugouState.isLoggedIn) {
                 "酷狗已登录：${kugouState.nickname.ifBlank { "UID ${kugouState.userid}" }}${if (kugouState.vipType > 0) " · VIP" else ""}"
             } else {
-                "酷狗状态：游客直连可用（登录后解锁每日自动领概念版 VIP）"
+                "酷狗状态：未登录（仅免费曲目可搜索/播放；VIP/付费曲需登录酷狗概念版）"
             },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onBackground,
@@ -373,10 +373,37 @@ private fun SourcesAndLyricsTab() {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
-                    if (kugouInput.isNotBlank()) {
-                        com.music.nightingale.data.domestic.KugouConceptStore.saveFromCookieOrPair(kugouInput)
-                        kugouInput = ""
-                        statusMsg = "酷狗概念版凭证已加密保存"
+                    val raw = kugouInput.trim()
+                    if (raw.isNotEmpty()) {
+                        scope.launch {
+                            val parsed = com.music.nightingale.data.domestic.parseKugouCookieOrPair(raw)
+                            if (parsed == null) {
+                                statusMsg = "未找到有效的 token/t 与 userid/KugooID（也支持 userid:token）"
+                                return@launch
+                            }
+                            when (val verified = com.music.nightingale.data.domestic.KugouConceptClient
+                                .verifyLogin(parsed.token, parsed.userid)) {
+                                is com.music.nightingale.data.domestic.KugouLoginVerification.Valid -> {
+                                    val current = com.music.nightingale.data.domestic.KugouConceptStore.state.value
+                                    com.music.nightingale.data.domestic.KugouConceptStore.saveLogin(
+                                        token = parsed.token,
+                                        userid = parsed.userid,
+                                        dfid = parsed.dfid.ifBlank { current.dfid },
+                                        nickname = verified.nickname.ifBlank { parsed.nickname },
+                                        vipType = if (verified.vipType > 0) verified.vipType else parsed.vipType,
+                                        vipToken = parsed.vipToken,
+                                        tokenFresh = false,
+                                    )
+                                    kugouInput = ""
+                                    statusMsg = "酷狗概念版登录成功 · ${verified.nickname.ifBlank { "已登录" }}"
+                                    com.music.nightingale.data.domestic.AutoCheckInManager.triggerSoon()
+                                }
+                                is com.music.nightingale.data.domestic.KugouLoginVerification.Invalid ->
+                                    statusMsg = verified.message
+                                is com.music.nightingale.data.domestic.KugouLoginVerification.Unavailable ->
+                                    statusMsg = verified.message
+                            }
+                        }
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = AccentRed),
@@ -406,7 +433,7 @@ private fun SourcesAndLyricsTab() {
         subtitle = "参考 MeloX-Android / mygo-music-qishui · 支持多源搜索、猜你喜欢推荐流与每日打卡",
     ) {
         Text(
-            text = if (sodaState.isLoggedIn) "汽水状态：已绑定账号 Cookie" else "汽水状态：游客直连模式（填入 Cookie 解锁个性推荐流与自动打卡）",
+            text = if (sodaState.isLoggedIn) "汽水状态：已绑定账号 Cookie" else "汽水状态：游客可浏览推荐与搜索（用登录弹窗扫码后可访问个人歌单）",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onBackground,
         )

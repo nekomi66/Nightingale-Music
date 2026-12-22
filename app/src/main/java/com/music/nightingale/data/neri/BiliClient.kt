@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.music.nightingale.auth.EncryptedPrefs
 import com.music.nightingale.data.Http
+import com.music.nightingale.data.sources.DeviceCodecs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -115,6 +116,8 @@ data class BiliAudioStream(
     val durationSec: Int = 0,
     val isPreview: Boolean = false,
     val sampleRateHz: Int? = null,
+    /** Remaining CDN URLs from `backupUrl`, ordered for playback failover. */
+    val fallbackUrls: List<String> = emptyList(),
 )
 
 data class BiliSubtitleCue(
@@ -272,9 +275,17 @@ object BiliClient {
                 return@withContext null
             }
             val fbDurationSec = fbData?.optInt("timelength", 0)?.div(1000) ?: durationSec
-            val durl = fbData?.optJSONArray("durl")?.optJSONObject(0)?.optString("url")
-                ?.takeIf { it.startsWith("http") }
-                ?: return@withContext null
+            val durlObj = fbData?.optJSONArray("durl")?.optJSONObject(0)
+            val fbUrls = buildList {
+                durlObj?.optString("url")?.let(::add)
+                durlObj?.optJSONArray("backup_url")?.let { arr ->
+                    for (i in 0 until arr.length()) arr.optString(i).let(::add)
+                }
+                durlObj?.optJSONArray("backupUrl")?.let { arr ->
+                    for (i in 0 until arr.length()) arr.optString(i).let(::add)
+                }
+            }
+            val (durl, fbFallbacks) = selectBiliStreamUrls(fbUrls) ?: return@withContext null
             BiliAudioStream(
                 url = durl,
                 bandwidth = 128_000L,
@@ -284,6 +295,7 @@ object BiliClient {
                 headers = STREAM_HEADERS,
                 durationSec = fbDurationSec,
                 isPreview = false,
+                fallbackUrls = fbFallbacks,
             )
         }
 
@@ -320,6 +332,19 @@ object BiliClient {
         }
 
     private fun extractBestDashAudio(obj: JSONObject, isLossless: Boolean, durationSec: Int = 0): BiliAudioStream? {
+        val bw = obj.optLong("bandwidth", 0L)
+        val rawCodec = obj.optString("codecs", "aac").lowercase(Locale.ROOT)
+        val normalizedCodec = when {
+            isLossless -> "flac"
+            rawCodec.contains("ec-3") || rawCodec.contains("eac3") -> "eac3"
+            rawCodec.contains("mp4a") -> "aac"
+            else -> rawCodec.ifBlank { "aac" }
+        }
+        val mimeType = obj.optString("mimeType", obj.optString("mime_type", "audio/mp4"))
+        // Dolby/E-AC-3 is licensed and its decoder ships with the vendor image,
+        // not with Android. Offering it on a phone that cannot decode it ends
+        // in a silently skipped track; skip it at the catalogue instead.
+        if (!isAudioCodecPlayable(normalizedCodec, mimeType, ::platformSupportsAudioMime)) return null
         val urls = buildList {
             obj.optString("baseUrl").takeIf { it.startsWith("http") }?.let(::add)
             obj.optString("base_url").takeIf { it.startsWith("http") }?.let(::add)
@@ -330,15 +355,7 @@ object BiliClient {
                 for (i in 0 until arr.length()) arr.optString(i).takeIf { it.startsWith("http") }?.let(::add)
             }
         }
-        val bestUrl = prioritizeBiliUrls(urls).firstOrNull() ?: return null
-        val bw = obj.optLong("bandwidth", 0L)
-        val rawCodec = obj.optString("codecs", "aac").lowercase(Locale.ROOT)
-        val normalizedCodec = when {
-            isLossless -> "flac"
-            rawCodec.contains("ec-3") || rawCodec.contains("eac3") -> "eac3"
-            rawCodec.contains("mp4a") -> "aac"
-            else -> rawCodec.ifBlank { "aac" }
-        }
+        val (bestUrl, fallbackUrls) = selectBiliStreamUrls(urls) ?: return null
         val sr = when {
             isLossless && bw >= 1_500_000L -> 96_000
             isLossless -> 48_000
@@ -347,15 +364,58 @@ object BiliClient {
         return BiliAudioStream(
             url = bestUrl,
             bandwidth = bw,
-            mimeType = obj.optString("mimeType", obj.optString("mime_type", "audio/mp4")),
+            mimeType = mimeType,
             codec = normalizedCodec,
             isLossless = isLossless,
             headers = STREAM_HEADERS,
             durationSec = durationSec,
             isPreview = false,
             sampleRateHz = sr,
+            fallbackUrls = fallbackUrls,
         )
     }
+
+    /**
+     * Whether the platform can decode this audio rendition.
+     *
+     * Only Dolby/E-AC-3 is gated: its decoder is licensed and present only on
+     * some vendor images, while AAC and FLAC ship with the platform. [supportsMime]
+     * is injected so pure JVM tests can stand in for the device's codec list
+     * without touching Android's MediaCodec APIs.
+     */
+    internal fun isAudioCodecPlayable(
+        codec: String,
+        mimeType: String,
+        supportsMime: (String) -> Boolean,
+    ): Boolean {
+        val normalizedCodec = codec.lowercase(Locale.ROOT)
+        val normalizedMime = mimeType.lowercase(Locale.ROOT)
+        val dolby = normalizedCodec in DOLBY_CODECS ||
+            normalizedMime.contains("eac3") ||
+            normalizedMime.contains("ec-3") ||
+            normalizedMime.contains("eac-3")
+        if (!dolby) return true
+        return DOLBY_MIMES.any(supportsMime)
+    }
+
+    private fun platformSupportsAudioMime(mime: String): Boolean = when (mime.lowercase(Locale.ROOT)) {
+        "audio/eac3", "audio/eac3-joc" -> DeviceCodecs.playsDolbyAtmos
+        else -> true
+    }
+
+    /**
+     * Orders every URL for one rendition and splits the primary from the
+     * backups. Bilibili's `backupUrl` array is the whole point: keeping only
+     * the first entry throws away every other CDN the API offered.
+     */
+    internal fun selectBiliStreamUrls(urls: List<String>): Pair<String, List<String>>? {
+        val ordered = prioritizeBiliUrls(urls.filter { it.startsWith("http") })
+        val primary = ordered.firstOrNull() ?: return null
+        return primary to ordered.drop(1)
+    }
+
+    private val DOLBY_MIMES = listOf("audio/eac3", "audio/eac3-joc")
+    private val DOLBY_CODECS = setOf("eac3", "ec-3", "eac-3", "eac3-joc")
 
     /** Prefers fast upos-*.bilivideo.com/cn CDN nodes as in NeriPlayer's BiliStreamUrls. */
     private fun prioritizeBiliUrls(urls: List<String>): List<String> =

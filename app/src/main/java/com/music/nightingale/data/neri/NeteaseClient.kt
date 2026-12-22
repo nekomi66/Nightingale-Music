@@ -4,12 +4,17 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.music.nightingale.auth.EncryptedPrefs
 import com.music.nightingale.data.Http
+import com.music.nightingale.data.domestic.AutoCheckInManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
 import okhttp3.Protocol
@@ -18,6 +23,7 @@ import okhttp3.Response
 import org.brotli.dec.BrotliInputStream
 import org.json.JSONObject
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.GZIPInputStream
 
@@ -57,15 +63,34 @@ object NeteaseCookieStore {
             ?.putString(KEY_COOKIE, header)
             ?.apply { if (nickname != null) putString(KEY_NICKNAME, nickname) }
             ?.apply()
+        // A different MUSIC_U is a different account; the previous account's
+        // check-in day/message must not be shown or treated as done for this one.
+        AutoCheckInManager.syncNeteaseAccount()
     }
 
     fun clear() {
         _cookies.value = emptyMap()
         _nickname.value = null
         prefs?.edit()?.clear()?.apply()
+        AutoCheckInManager.syncNeteaseAccount()
     }
 
     fun effectiveCookies(): Map<String, String> = defaultCookies() + _cookies.value
+
+    /** Opaque, stable key for the account behind the current cookies. */
+    fun accountKey(): String = accountKeyFor(_cookies.value)
+
+    /**
+     * Hash of MUSIC_U, so AutoCheckInManager can keep its stored check-in
+     * result tied to one account without persisting the session cookie itself.
+     */
+    internal fun accountKeyFor(cookies: Map<String, String>): String {
+        val musicU = cookies["MUSIC_U"].orEmpty()
+        if (musicU.isBlank()) return ""
+        return MessageDigest.getInstance("SHA-256")
+            .digest(musicU.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+    }
 
     private fun defaultCookies(): Map<String, String> = mapOf(
         "os" to "pc",
@@ -110,6 +135,19 @@ data class NeteaseStream(
     val sizeBytes: Long = 0L,
     val sampleRateHz: Int = 0,
     val fee: Int = 0,
+)
+
+/**
+ * Outcome of a daily check-in, including whether retrying makes sense.
+ *
+ * A missing HTTP response (timeout, network error, 5xx) is transient; a
+ * business refusal such as "not today's task" is not, and retrying it would
+ * only hammer the endpoint.
+ */
+data class NeteaseCheckInResult(
+    val success: Boolean,
+    val message: String,
+    val retryable: Boolean = false,
 )
 
 data class NeteaseLyricPayload(
@@ -391,21 +429,78 @@ object NeteaseClient {
         allowPreview: Boolean = false,
     ): NeteaseStream? =
         withContext(Dispatchers.IO) {
-            val startIdx = QUALITY_LADDER.indexOf(preferredLevel).takeIf { it >= 0 } ?: 2
-            val levelsToTry = QUALITY_LADDER.drop(startIdx)
-            var fallbackPreview: NeteaseStream? = null
-
-            for (level in levelsToTry) {
-                currentCoroutineContext().ensureActive()
-                val candidate = requestSongUrl(songId, level, expectedDurationMs) ?: continue
-                if (!candidate.isPreview) return@withContext candidate
-                if (fallbackPreview == null) fallbackPreview = candidate
-                // VIP-only (fee=1) or paid album (fee=4): every lower tier also returns a 30s/33s preview.
-                // Short-circuit immediately so SourceResolver switches to another full-length platform fast.
-                if (candidate.fee == 1 || candidate.fee == 4) break
-            }
-            if (allowPreview) fallbackPreview else null
+            resolveStreamUrlWith(
+                songId = songId,
+                preferredLevel = preferredLevel,
+                expectedDurationMs = expectedDurationMs,
+                allowPreview = allowPreview,
+            ) { id, level, expected -> requestSongUrl(id, level, expected) }
         }
+
+    /**
+     * Resolves the best full-length tier in parallel.
+     *
+     * The quality ladder used to be walked one request at a time, so six
+     * seven-second call timeouts meant the first stream could not arrive inside
+     * playback's budget at all. Every tier from [preferredLevel] down is now
+     * asked at once: the first full-length answer at the highest tier wins, and
+     * lower tiers are cancelled as soon as nothing still running can outrank an
+     * answer in hand. A preview at fee 1/4 (VIP-only / paid album) cancels the
+     * lower tiers because they can only return previews too.
+     *
+     * [request] is injectable so this concurrency and priority logic is covered
+     * by pure JVM tests without touching the network. Cancellation propagates
+     * and cancels every in-flight tier.
+     */
+    internal suspend fun resolveStreamUrlWith(
+        songId: Long,
+        preferredLevel: String,
+        expectedDurationMs: Long,
+        allowPreview: Boolean,
+        request: suspend (Long, String, Long) -> NeteaseStream?,
+    ): NeteaseStream? = coroutineScope {
+        val startIdx = QUALITY_LADDER.indexOf(preferredLevel).takeIf { it >= 0 } ?: 2
+        val levels = QUALITY_LADDER.drop(startIdx)
+        val pending = levels.mapIndexed { index, level ->
+            index to async { request(songId, level, expectedDurationMs) }
+        }.toMutableList()
+        var best: NeteaseStream? = null
+        var bestIndex = Int.MAX_VALUE
+        var preview: NeteaseStream? = null
+        var previewIndex = Int.MAX_VALUE
+        try {
+            while (pending.isNotEmpty()) {
+                currentCoroutineContext().ensureActive()
+                val (index, candidate) = select<Pair<Int, NeteaseStream?>> {
+                    pending.forEach { attempt -> attempt.second.onAwait { attempt.first to it } }
+                }
+                pending.removeAll { it.first == index }
+                if (candidate == null) continue
+                if (!candidate.isPreview) {
+                    if (index < bestIndex) {
+                        best = candidate
+                        bestIndex = index
+                    }
+                } else {
+                    if (index < previewIndex) {
+                        preview = candidate
+                        previewIndex = index
+                    }
+                    // VIP-only (fee=1) or paid album (fee=4): every lower tier
+                    // also returns a 30s/33s preview, so stop asking them.
+                    if (candidate.fee == 1 || candidate.fee == 4) {
+                        pending.filter { it.first > index }.forEach { it.second.cancel() }
+                        pending.removeAll { it.first > index }
+                    }
+                }
+                // No still-running tier can outrank the best non-preview answer.
+                if (best != null && pending.none { it.first < bestIndex }) break
+            }
+        } finally {
+            pending.forEach { it.second.cancel() }
+        }
+        best ?: if (allowPreview) preview else null
+    }
 
     private fun requestSongUrl(songId: Long, level: String, expectedDurationMs: Long = 0L): NeteaseStream? {
         val payload = mapOf(
@@ -878,15 +973,42 @@ object NeteaseClient {
     }
 
     /** Netease Cloud Music daily check-in (Android client type=0 + Web type=1). */
-    suspend fun dailySignIn(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
-        if (!NeteaseCookieStore.isLoggedIn) return@withContext false to "未登录网易云音乐"
+    suspend fun dailySignIn(): Pair<Boolean, String> {
+        val result = dailySignInDetailed()
+        return result.success to result.message
+    }
+
+    /**
+     * Daily check-in that also says whether a failure is worth retrying.
+     *
+     * Network/timeout failures and 5xx responses are marked [NeteaseCheckInResult.retryable];
+     * a business refusal with a server message is not, so the worker never
+     * loops on something that cannot succeed today.
+     */
+    suspend fun dailySignInDetailed(): NeteaseCheckInResult = withContext(Dispatchers.IO) {
+        if (!NeteaseCookieStore.isLoggedIn) {
+            return@withContext NeteaseCheckInResult(false, "未登录网易云音乐")
+        }
         var ok = false
+        var networkFailure = false
         val msgs = mutableListOf<String>()
         for ((type, label) in listOf(0 to "客户端", 1 to "网页端")) {
-            val body = runCatching {
+            currentCoroutineContext().ensureActive()
+            val body = try {
                 postWeApi("https://music.163.com/weapi/point/dailyTask", mapOf("type" to type))
-            }.getOrNull()
-            val json = body?.let { runCatching { JSONObject(it) }.getOrNull() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                networkFailure = true
+                null
+            } catch (e: Exception) {
+                null
+            }
+            if (body == null) {
+                if (msgs.isEmpty()) msgs += "$label:网络异常"
+                continue
+            }
+            val json = runCatching { JSONObject(body) }.getOrNull()
             val code = json?.optInt("code", -1) ?: -1
             when (code) {
                 200 -> {
@@ -900,11 +1022,15 @@ object NeteaseClient {
                 }
                 else -> {
                     val m = json?.optString("msg").orEmpty()
-                    if (m.isNotBlank()) msgs += "$label:$m"
+                    if (m.isNotBlank()) msgs += "$label:$m" else msgs += "$label:签到失败"
                 }
             }
         }
-        ok to msgs.joinToString(" · ").ifBlank { "网易云签到完成" }
+        NeteaseCheckInResult(
+            success = ok,
+            message = msgs.joinToString(" · ").ifBlank { if (ok) "网易云签到完成" else "网易云签到失败" },
+            retryable = !ok && networkFailure,
+        )
     }
 
     private fun postWeApi(url: String, payload: Map<String, Any>): String {

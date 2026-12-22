@@ -1459,7 +1459,7 @@ private fun DesktopAboutScreen() {
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            "v1.10.1 Desktop · 开发者 Nekomi · GNU GPL v3.0",
+                            "v1.20 Desktop · 开发者 Nekomi · GNU GPL v3.0",
                             style = MaterialTheme.typography.bodyMedium,
                             color = AppleRed,
                             fontWeight = FontWeight.Medium,
@@ -1489,7 +1489,7 @@ private fun DesktopAboutScreen() {
                 Column(Modifier.padding(horizontal = 18.dp, vertical = 6.dp)) {
                     DesktopAboutInfoRow("开发者", "Nekomi")
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    DesktopAboutInfoRow("当前版本", "v1.10.1 (Windows x64 / Linux amd64)")
+                    DesktopAboutInfoRow("当前版本", "v1.20 (Windows x64 / Linux amd64)")
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     DesktopAboutInfoRow("开源协议", "GNU General Public License v3.0")
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)

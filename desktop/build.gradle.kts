@@ -71,7 +71,7 @@ compose.desktop {
             )
 
             packageName = if (isLinux) "nightingale-music" else "Nightingale Music"
-            packageVersion = (rootProject.extra["nightingaleVersionName"] as? String) ?: "1.10.1"
+            packageVersion = (rootProject.extra["nightingaleVersionName"] as? String) ?: "1.20"
             description = "Nightingale Music - Open-source multi-source lossless music player by Nekomi"
             vendor = "Nekomi"
             copyright = "Copyright (c) 2026 Nekomi - GPL-3.0"
@@ -91,8 +91,8 @@ compose.desktop {
             linux {
                 iconFile.set(project.file("src/main/resources/icon.png"))
                 packageName = "nightingale-music"
-                debPackageVersion = (rootProject.extra["nightingaleVersionName"] as? String) ?: "1.10.1"
-                rpmPackageVersion = (rootProject.extra["nightingaleVersionName"] as? String) ?: "1.10.1"
+                debPackageVersion = (rootProject.extra["nightingaleVersionName"] as? String) ?: "1.20"
+                rpmPackageVersion = (rootProject.extra["nightingaleVersionName"] as? String) ?: "1.20"
                 menuGroup = "AudioVideo;Audio;Music;Player;"
                 appCategory = "AudioVideo"
                 shortcut = true
