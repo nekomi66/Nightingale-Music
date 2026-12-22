@@ -63,6 +63,13 @@ compose.desktop {
             "-Dsun.java2d.opengl=true",
         )
 
+        // Package builders (especially Windows EXE) require MAJOR.MINOR.BUILD,
+        // while the shared Android/desktop versionName may be "1.20".
+        val desktopVersion = ((rootProject.extra["nightingaleVersionName"] as? String) ?: "1.20").let { raw ->
+            val parts = raw.split('.')
+            if (parts.size >= 3) raw else raw + ".0".repeat(3 - parts.size)
+        }
+
         nativeDistributions {
             targetFormats(
                 TargetFormat.Exe,
@@ -71,7 +78,7 @@ compose.desktop {
             )
 
             packageName = if (isLinux) "nightingale-music" else "Nightingale Music"
-            packageVersion = (rootProject.extra["nightingaleVersionName"] as? String) ?: "1.20"
+            packageVersion = desktopVersion
             description = "Nightingale Music - Open-source multi-source lossless music player by Nekomi"
             vendor = "Nekomi"
             copyright = "Copyright (c) 2026 Nekomi - GPL-3.0"
@@ -91,8 +98,8 @@ compose.desktop {
             linux {
                 iconFile.set(project.file("src/main/resources/icon.png"))
                 packageName = "nightingale-music"
-                debPackageVersion = (rootProject.extra["nightingaleVersionName"] as? String) ?: "1.20"
-                rpmPackageVersion = (rootProject.extra["nightingaleVersionName"] as? String) ?: "1.20"
+                debPackageVersion = desktopVersion
+                rpmPackageVersion = desktopVersion
                 menuGroup = "AudioVideo;Audio;Music;Player;"
                 appCategory = "AudioVideo"
                 shortcut = true
