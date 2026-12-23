@@ -62,4 +62,35 @@ class ProSoundEngineTest {
         }
         ProSoundBus.selectMode(ProSoundMode.OFF)
     }
+
+    @Test
+    fun activeZeroParamsPreservesFullSpectrumFlat() {
+        ProSoundBus.update {
+            it.copy(
+                mode = ProSoundMode.MASTER_ENHANCE,
+                smartAutoControl = false,
+                spatialDepth = 0f,
+                surroundImmersion = 0f,
+                bassPunch = 0f,
+                vocalClarity = 0f,
+                masterAir = 0f,
+                tubeWarmth = 0f,
+            )
+        }
+        val stage = ProSoundFloatStage(isAudible = { true })
+        stage.configure(48_000, 2)
+        val frames = 512
+        val block = AudioBlock(channelCount = 2, capacityFrames = frames)
+        block.setFrameCount(frames)
+        // 8 kHz test tone right inside the 6.5–10.5 kHz upper-presence band
+        for (i in 0 until frames * 2) {
+            block.samples[i] = sin(2.0 * PI * 8000.0 * (i / 2) / 48_000.0).toFloat() * 0.4f
+        }
+        val original = block.samples.copyOf()
+        stage.process(block)
+        for (i in original.indices) {
+            assertEquals("Zero-gain active mode must preserve 8 kHz band with unity sum", original[i], block.samples[i], 1e-4f)
+        }
+        ProSoundBus.selectMode(ProSoundMode.OFF)
+    }
 }

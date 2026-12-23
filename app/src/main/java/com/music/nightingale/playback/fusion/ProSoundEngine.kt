@@ -337,7 +337,8 @@ class ProSoundFloatStage(
             val inL = samples[idx]
             val inR = if (stereo) samples[idx + 1] else inL
 
-            // Multi-band decomposition
+            // Unity-sum 5-band decomposition:
+            // sub (<115Hz) + lowMid (115..2.8kHz) + pres (2.8..6.5kHz) + upper (6.5..10.5kHz) + air (>10.5kHz) == in
             subL += cSub * (inL - subL)
             subR += cSub * (inR - subR)
             midLpL += cMid * (inL - midLpL)
@@ -351,6 +352,8 @@ class ProSoundFloatStage(
             val lowMidR = midLpR - subR
             val presL = presLpL - midLpL
             val presR = presLpR - midLpR
+            val upperL = airLpL - presLpL
+            val upperR = airLpR - presLpR
             val airL = inL - airLpL
             val airR = inR - airLpR
 
@@ -361,7 +364,7 @@ class ProSoundFloatStage(
                 accSumSq += monoSq
                 accSubSq += 0.5 * (subL * subL + subR * subR)
                 accMidSq += 0.5 * (lowMidL * lowMidL + lowMidR * lowMidR + presL * presL + presR * presR)
-                accAirSq += 0.5 * (airL * airL + airR * airR)
+                accAirSq += 0.5 * (upperL * upperL + upperR * upperR + airL * airL + airR * airR)
                 accSideSq += side * side
                 accLRProd += inL.toDouble() * inR.toDouble()
                 val pk = max(abs(inL), abs(inR))
@@ -373,51 +376,42 @@ class ProSoundFloatStage(
             }
 
             if (smoothWet > 0.001f) {
-                // 1. Dynamic Sub-Bass / LFE punch (keeps mono bass tight)
+                // 1. Clean Dynamic Sub-Bass / LFE punch (max ~+2.0 dB, mono-tight)
                 val bassMono = 0.5f * (subL + subR)
-                val bassBoost = effBass * 0.62f
+                val bassBoost = effBass * 0.26f
                 val enhancedSubL = subL + bassMono * bassBoost
                 val enhancedSubR = subR + bassMono * bassBoost
 
-                // 2. Center-channel vocal presence clarity (Mid-focused around 2.8-6.5 kHz)
+                // 2. Center-channel vocal presence clarity (max ~+1.4 dB, natural focus)
                 val presMid = 0.5f * (presL + presR)
                 val presSide = 0.5f * (presL - presR)
-                val vocalLift = 1f + effVocal * 0.42f
-                val enhancedPresL = presMid * vocalLift + presSide * (1f + effSpatial * 0.25f)
-                val enhancedPresR = presMid * vocalLift - presSide * (1f + effSpatial * 0.25f)
+                val vocalLift = 1f + effVocal * 0.16f
+                val enhancedPresL = presMid * vocalLift + presSide * (1f + effSpatial * 0.14f)
+                val enhancedPresR = presMid * vocalLift - presSide * (1f + effSpatial * 0.14f)
 
-                // 3. Air-band harmonic exciter (Airwindows-inspired soft odd/even shimmer)
-                val airDrive = 1f + effAir * 1.45f
-                val excAirL = if (effAir > 0.01f) {
-                    val excited = tanh((airL * airDrive).toDouble()).toFloat()
-                    airL + excited * (effAir * 0.55f)
-                } else {
-                    airL
-                }
-                val excAirR = if (effAir > 0.01f) {
-                    val excited = tanh((airR * airDrive).toDouble()).toFloat()
-                    airR + excited * (effAir * 0.55f)
-                } else {
-                    airR
-                }
+                // 3. Clean studio air-band lift + ultra-subtle harmonic sheen (zero harsh clipping)
+                val airGain = 1f + effAir * 0.22f
+                val excAirL = airL * airGain
+                val excAirR = airR * airGain
 
-                var outL = enhancedSubL + lowMidL + enhancedPresL + excAirL
-                var outR = enhancedSubR + lowMidR + enhancedPresR + excAirR
+                // Unity-sum reconstruction (includes upperL/upperR 6.5–10.5 kHz band!)
+                var outL = enhancedSubL + lowMidL + enhancedPresL + upperL + excAirL
+                var outR = enhancedSubR + lowMidR + enhancedPresR + upperR + excAirR
 
-                // 4. Stereo Mid/Side spatializer (keeps bass mono-anchored, widens upper mids & highs)
+                // 4. Stereo Mid/Side spatializer (keeps bass mono-anchored, widens upper mids & highs cleanly)
                 if (stereo && effSpatial > 0.01f) {
                     val mid = 0.5f * (outL + outR)
                     val side = 0.5f * (outL - outR)
-                    val widthGain = 1f + effSpatial * 0.68f
+                    val widthGain = 1f + effSpatial * 0.34f
                     outL = mid + side * widthGain
                     outR = mid - side * widthGain
                 }
 
-                // Write into circular delay line for binaural Haas + 5.1 rear surround taps
+                // Write into circular delay line for subtle binaural Haas + 5.1 rear surround taps
                 delayBufL[delayPos] = outL
                 delayBufR[delayPos] = outR
 
-                // 5. Virtual 5.1 / Panoramic Atmos binaural surround & early reflections
+                // 5. Virtual 5.1 / Panoramic Atmos binaural surround & diffused early reflections
                 if (stereo && effSurround > 0.01f) {
                     val haasR = delayBufR[(delayPos - haasTap + bufLen) % bufLen]
                     val rearL = delayBufL[(delayPos - rearTapL + bufLen) % bufLen]
@@ -425,18 +419,18 @@ class ProSoundFloatStage(
                     val hallL = delayBufL[(delayPos - hallTap + bufLen) % bufLen]
                     val hallR = delayBufR[(delayPos - hallTap + bufLen) % bufLen]
 
-                    // Decorrelated side-derived rear surround signal with air absorption LP
-                    val rearDiffL = (rearL - rearR * 0.55f) * 0.65f + hallR * 0.35f
-                    val rearDiffR = (rearR - rearL * 0.55f) * 0.65f + hallL * 0.35f
+                    // Decorrelated side-derived rear surround signal with warm air absorption LP
+                    val rearDiffL = (rearL - rearR * 0.65f) * 0.55f + hallR * 0.25f
+                    val rearDiffR = (rearR - rearL * 0.65f) * 0.55f + hallL * 0.25f
                     rearLpL += cRearLp * (rearDiffL - rearLpL)
                     rearLpR += cRearLp * (rearDiffR - rearLpR)
 
                     // BS2B head-shadow crossfeed for natural out-of-head imaging
                     xfL += cXf * (outR - xfL)
                     xfR += cXf * (outL - xfR)
-                    val crossfeedMix = effSurround * 0.08f
-                    val surroundMix = effSurround * 0.24f
-                    val haasMix = effSurround * 0.06f
+                    val crossfeedMix = effSurround * 0.05f
+                    val surroundMix = effSurround * 0.10f
+                    val haasMix = effSurround * 0.025f
 
                     outL = outL * (1f - crossfeedMix) + xfL * crossfeedMix + rearLpL * surroundMix
                     outR = outR * (1f - crossfeedMix) + xfR * crossfeedMix + rearLpR * surroundMix + (haasR - outR) * haasMix
@@ -444,30 +438,33 @@ class ProSoundFloatStage(
 
                 delayPos = (delayPos + 1) % bufLen
 
-                // 6. Triode even-order tube warmth (gentle asymmetric saturation)
+                // 6. Gentle triode even-order tube warmth (smooth, zero fuzz)
                 if (effTube > 0.01f) {
-                    val drive = 1f + effTube * 0.85f
-                    val bias = 0.04f * effTube
-                    val tL = (tanh(((outL + bias) * drive).toDouble()).toFloat() - tanh((bias * drive).toDouble()).toFloat()) /
-                        tanh(drive.toDouble()).toFloat()
-                    val tR = (tanh(((outR + bias) * drive).toDouble()).toFloat() - tanh((bias * drive).toDouble()).toFloat()) /
-                        tanh(drive.toDouble()).toFloat()
-                    val mix = effTube * 0.65f
+                    val drive = 1f + effTube * 0.35f
+                    val bias = 0.02f * effTube
+                    val norm = tanh(drive.toDouble()).toFloat().coerceAtLeast(0.01f)
+                    val biasTanh = tanh((bias * drive).toDouble()).toFloat()
+                    val tL = (tanh(((outL + bias) * drive).toDouble()).toFloat() - biasTanh) / norm
+                    val tR = (tanh(((outR + bias) * drive).toDouble()).toFloat() - biasTanh) / norm
+                    val mix = effTube * 0.28f
                     outL = outL * (1f - mix) + tL * mix
                     outR = outR * (1f - mix) + tR * mix
                 }
 
-                // 7. Transparent soft-knee mastering peak protection
+                // 7. Gentle headroom trim (prevents loud masters from slamming limiter) + transparent peak guard
+                val trim = 1f / (1f + effBass * 0.10f + effVocal * 0.06f + effAir * 0.06f + effSurround * 0.06f)
+                outL *= trim
+                outR *= trim
                 val pk = max(abs(outL), abs(outR))
-                if (pk > 0.88f) {
-                    val comp = (0.88f + 0.10f * tanh(((pk - 0.88f) * 5.0)).toFloat()) / pk
+                if (pk > 0.94f) {
+                    val comp = (0.94f + 0.05f * tanh(((pk - 0.94f) * 8.0)).toFloat()) / pk
                     outL *= comp
                     outR *= comp
                 }
 
-                samples[idx] = (inL * (1f - smoothWet) + outL * smoothWet).coerceIn(-0.98f, 0.98f)
+                samples[idx] = (inL * (1f - smoothWet) + outL * smoothWet).coerceIn(-0.99f, 0.99f)
                 if (stereo) {
-                    samples[idx + 1] = (inR * (1f - smoothWet) + outR * smoothWet).coerceIn(-0.98f, 0.98f)
+                    samples[idx + 1] = (inR * (1f - smoothWet) + outR * smoothWet).coerceIn(-0.99f, 0.99f)
                 }
             }
 

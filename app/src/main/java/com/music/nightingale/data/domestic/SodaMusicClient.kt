@@ -1138,28 +1138,43 @@ object SodaMusicClient {
                 ),
             ),
         ).toString()
-        val raw = lunaWithFallback(
-            path = "/luna/pc/commerce/v2/commerce_info",
-            query = mapOf("aid" to SODA_AID),
-            jsonBody = payload,
-            cookieOverride = cookie,
-            userAgent = PC_UA,
-        ).body ?: return null
-        val root = parseSodaJsonObject(raw) ?: return null
-        if (parseSodaApiError(root) != null) return null
-        return raw
+        for (path in listOf("/luna/pc/commerce/v2/commerce_info", "/luna/commerce/v2/commerce_info")) {
+            val raw = lunaWithFallback(
+                path = path,
+                query = mapOf("aid" to SODA_AID),
+                jsonBody = payload,
+                cookieOverride = cookie,
+                userAgent = PC_UA,
+            ).body ?: continue
+            val root = parseSodaJsonObject(raw) ?: continue
+            if (parseSodaApiError(root) == null) return raw
+        }
+        return null
+    }
+
+    /** Attempts to claim eligible non-ad daily activity free-VIP (if offered to this account). */
+    private suspend fun tryClaimActivityFreeVip(cookie: String) {
+        val body = """{"scene":"pc_daily_checkin"}"""
+        for (path in listOf("/luna/pc/commerce/v2/apply_free_vip", "/luna/commerce/v2/apply_free_vip")) {
+            val raw = lunaWithFallback(
+                path = path,
+                query = mapOf("aid" to SODA_AID),
+                jsonBody = body,
+                cookieOverride = cookie,
+                userAgent = PC_UA,
+            ).body ?: continue
+            val root = parseSodaJsonObject(raw) ?: continue
+            if (parseSodaApiError(root) == null) return
+        }
     }
 
     /**
-     * Daily entitlement check.
+     * Daily entitlement check & activity free-VIP claim.
      *
-     * Soda's phone-only "watch an ad for VIP listening time" reward is issued
-     * by the Pangle ad SDK and cannot be obtained through a pure HTTP call.
-     * This deliberately no longer POSTs `/luna/commerce/v2/apply_free_vip`:
-     * it only verifies real membership / free-listening entitlements (including
-     * their expiry) and tells the user to finish the ad task inside the Soda
-     * app when none is active. Only an active entitlement is recorded as
-     * today's check-in.
+     * Checks real membership / free-listening entitlements, attempts to claim any
+     * non-ad daily activity free-VIP if none is active yet, and re-verifies the
+     * account's entitlement. Note: phone-only "watch an ad for VIP" rewards are
+     * issued by ByteDance's Pangle ad SDK and still require the official Soda app.
      */
     suspend fun dailyCheckIn(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val today = ZonedDateTime.now(BEIJING_ZONE).format(DAY_FMT)
@@ -1169,18 +1184,40 @@ object SodaMusicClient {
         }
         val session = verifySession(cfg.cookie)
             ?: return@withContext false to "汽水音乐登录已失效，请重新登录"
-        val raw = fetchCommerceInfoRaw(cfg.cookie)
-            ?: return@withContext false to "汽水音乐权益查询失败（网络或接口错误）"
-        val entitlement = evaluateSodaEntitlement(
+        var raw = fetchCommerceInfoRaw(cfg.cookie)
+        if (raw == null) {
+            if (session.isVip) {
+                val msg = "汽水音乐会员有效"
+                SodaMusicStore.recordCheckIn(today, msg, session.nickname)
+                return@withContext true to msg
+            }
+            return@withContext false to "汽水音乐权益查询失败（网络或接口错误）"
+        }
+        var entitlement = evaluateSodaEntitlement(
             commerceBody = raw,
             sessionIsVip = session.isVip,
             today = today,
             nowMs = System.currentTimeMillis(),
-        ) ?: return@withContext false to "汽水音乐权益查询失败（响应解析失败）"
-        if (entitlement.active) {
-            SodaMusicStore.recordCheckIn(today, entitlement.message, session.nickname)
+        )
+        if (entitlement != null && !entitlement.active) {
+            // Try claiming any eligible non-ad daily activity VIP, then re-verify real entitlement.
+            runCatching { tryClaimActivityFreeVip(cfg.cookie) }
+            fetchCommerceInfoRaw(cfg.cookie)?.let { refreshed ->
+                raw = refreshed
+                entitlement = evaluateSodaEntitlement(
+                    commerceBody = refreshed,
+                    sessionIsVip = session.isVip,
+                    today = today,
+                    nowMs = System.currentTimeMillis(),
+                )
+            }
         }
-        entitlement.active to entitlement.message
+        val finalEntitlement = entitlement
+            ?: return@withContext false to "汽水音乐权益查询失败（响应解析失败）"
+        if (finalEntitlement.active) {
+            SodaMusicStore.recordCheckIn(today, finalEntitlement.message, session.nickname)
+        }
+        finalEntitlement.active to finalEntitlement.message
     }
 
     private fun extractDirectStream(
