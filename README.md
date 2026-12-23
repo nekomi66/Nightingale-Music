@@ -96,7 +96,7 @@ cd web
 pnpm install --frozen-lockfile
 pnpm build
 # Arch Linux / Manjaro / EndeavourOS 原生一键安装（从 GitHub Releases 下载 .pkg.tar.zst 后）
-sudo pacman -U Nightingale-Music-1.25-linux-x86_64.pkg.tar.zst
+sudo pacman -U Nightingale-Music-1.35-linux-x86_64.pkg.tar.zst
 ```
 
 Release / APK 签名配置见 `keystore.properties.example` 与 `.github/workflows/android.yml`。
