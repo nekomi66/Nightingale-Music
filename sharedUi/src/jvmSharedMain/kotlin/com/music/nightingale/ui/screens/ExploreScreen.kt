@@ -66,8 +66,9 @@ fun ExploreScreen(
     pullState: PullToRefreshState,
     contentPadding: PaddingValues,
     modifier: Modifier = Modifier,
-    /** The big "Explore" heading; the desktop's pages carry none. */
+    /** The big heading; the desktop's pages carry none. */
     showTitle: Boolean = true,
+    title: String? = null,
 ) {
     PullToRefresh(
         refreshing = refreshing,
@@ -85,7 +86,7 @@ fun ExploreScreen(
                 if (showTitle) {
                     item {
                         Text(
-                            text = stringResource(Res.string.explore),
+                            text = title ?: stringResource(Res.string.explore),
                             style = MaterialTheme.typography.displayLarge,
                             color = MaterialTheme.colorScheme.onBackground,
                             // 14dp under the title, the same gap Library leaves

@@ -578,7 +578,7 @@ private fun NightingaleApp(
     // rather than inside the bar because the page's scroll is what drives it,
     // and the page is a sibling of the bar rather than a child.
     val navBarScroll = rememberFloatingTabBarScrollConnection()
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(TAB_HOME) }
     // Explore loads the first time it's shown, not at launch beside Home.
     LaunchedEffect(selectedTab) {
         if (selectedTab == TAB_EXPLORE) viewModel.onExploreShown()
@@ -1395,6 +1395,7 @@ private fun NightingaleApp(
     val homeLabel = stringResource(R.string.home)
     val playLabel = stringResource(R.string.play)
     val exploreLabel = stringResource(R.string.explore)
+    val categoriesLabel = stringResource(R.string.categories)
     val libraryLabel = stringResource(R.string.library)
     val radioLabel = stringResource(R.string.radio)
     val searchLabel = stringResource(R.string.search)
@@ -1403,10 +1404,11 @@ private fun NightingaleApp(
     val queueLabel = stringResource(R.string.queue)
     val sharedLinkLabel = stringResource(R.string.shared_link)
     val openedFileLabel = stringResource(R.string.opened_file)
-    val tabs = remember(homeLabel, exploreLabel, radioLabel, libraryLabel, searchLabel) {
+    val tabs = remember(exploreLabel, homeLabel, categoriesLabel, radioLabel, libraryLabel, searchLabel) {
         listOf(
-            BottomTab(homeLabel, NightingaleIcons.Home),
             BottomTab(exploreLabel, NightingaleIcons.TabExplore),
+            BottomTab(homeLabel, NightingaleIcons.Home),
+            BottomTab(categoriesLabel, NightingaleIcons.GridView),
             BottomTab(radioLabel, NightingaleIcons.TabRadio),
             BottomTab(libraryLabel, NightingaleIcons.TabLibrary),
             BottomTab(searchLabel, NightingaleIcons.TabSearch),
@@ -3292,8 +3294,9 @@ private fun NightingaleApp(
                                 isLoadingPlayback = playPauseBusy,
                                 positionMs = player.position.positionMs,
                                 durationMs = player.durationMs,
+                                lyrics = lyrics,
                                 isFavoritedOf = { song -> likeStatusOf(song) == LikeStatus.LIKE },
-                                onBack = { navigator.pop() },
+                                bottomInset = 24.dp,
                                 onPlaySong = { song, feedSongs ->
                                     val idx = feedSongs.indexOfFirst { it.videoId == song.videoId }.coerceAtLeast(0)
                                     playFrom(
@@ -3303,6 +3306,15 @@ private fun NightingaleApp(
                                     )
                                 },
                                 onPlayPause = { togglePlayPause() },
+                                onSeekTo = { targetMs ->
+                                    controller?.let { c ->
+                                        val dur = c.duration
+                                        c.seekTo(
+                                            if (dur > 0L) targetMs.coerceIn(0L, (dur - SEEK_END_GUARD_MS).coerceAtLeast(0L))
+                                            else targetMs.coerceAtLeast(0L),
+                                        )
+                                    }
+                                },
                                 onToggleFavorite = { song -> toggleLikeOf(song) },
                                 onOpenSongMenu = { song -> songActions = song },
                                 onOpenFullPlayer = {
@@ -3605,6 +3617,47 @@ private fun NightingaleApp(
                                 },
                             )
                         } else when ((destination as? AppDestination.Tab)?.index ?: selectedTab) {
+                            TAB_EXPLORE_FEED -> com.music.nightingale.ui.screens.ExploreFeedScreen(
+                                currentSong = player.song,
+                                isPlaying = player.isPlaying,
+                                isLoadingPlayback = playPauseBusy,
+                                positionMs = player.position.positionMs,
+                                durationMs = player.durationMs,
+                                lyrics = lyrics,
+                                isFavoritedOf = { song -> likeStatusOf(song) == LikeStatus.LIKE },
+                                bottomInset = if (useSideNavRail) 24.dp else 94.dp,
+                                onPlaySong = { song, feedSongs ->
+                                    val idx = feedSongs.indexOfFirst { it.videoId == song.videoId }.coerceAtLeast(0)
+                                    playFrom(
+                                        allSongs = feedSongs,
+                                        allIndex = idx,
+                                        source = QueueSource("探索推荐流", PlaybackSourceType.EXPLORE),
+                                    )
+                                },
+                                onPlayPause = { togglePlayPause() },
+                                onSeekTo = { targetMs ->
+                                    controller?.let { c ->
+                                        val dur = c.duration
+                                        c.seekTo(
+                                            if (dur > 0L) targetMs.coerceIn(0L, (dur - SEEK_END_GUARD_MS).coerceAtLeast(0L))
+                                            else targetMs.coerceAtLeast(0L),
+                                        )
+                                    }
+                                },
+                                onToggleFavorite = { song -> toggleLikeOf(song) },
+                                onOpenSongMenu = { song -> songActions = song },
+                                onOpenFullPlayer = {
+                                    if (reducePlayerMotion) showNowPlaying = true
+                                    else playerSheetMotion.open()
+                                },
+                                onOpenFeedSourceSettings = {
+                                    navigator.push(
+                                        AppRoute.SettingsChoice(
+                                            com.music.nightingale.ui.screens.SettingsChoiceKind.EXPLORE_FEED_SOURCE,
+                                        ),
+                                    )
+                                },
+                            )
                             TAB_HOME -> HomeScreen(
                                 state = visibleHomeState,
                                 listState = homeListState,
@@ -3707,6 +3760,7 @@ private fun NightingaleApp(
                                 onRefresh = { viewModel.refresh(MainViewModel.Feed.EXPLORE) },
                                 pullState = explorePull,
                                 contentPadding = listPadding,
+                                title = categoriesLabel,
                             )
                             TAB_SEARCH -> SearchScreen(
                                 query = query,
@@ -4040,7 +4094,9 @@ private fun NightingaleApp(
                     )
                 }
 
-                if (route != AppRoute.ExploreFeed) {
+                val isExploreFeedVisible = (route == null && detail == null && selectedTab == TAB_EXPLORE_FEED) ||
+                    route == AppRoute.ExploreFeed
+                if (!isExploreFeedVisible) {
                 FrostedTopBar(
                     title = when (route) {
                         AppRoute.Spotify -> stringResource(R.string.spotify)
@@ -4100,16 +4156,6 @@ private fun NightingaleApp(
                         route != null || detail != null || selectedMoodGenre != null -> goBack
                         else -> null
                     },
-                    leading = if (
-                        selectedTab == TAB_HOME && route == null && detail == null && selectedMoodGenre == null
-                    ) {
-                        {
-                            com.music.nightingale.ui.components.HomeExplorePillButton(
-                                onClick = { navigator.push(AppRoute.ExploreFeed) },
-                                hazeState = hazeState,
-                            )
-                        }
-                    } else null,
                     modifier = Modifier.align(Alignment.TopCenter),
                     // Only on the Search tab itself, not on anything pushed over it.
                     accessory = if (
@@ -4400,14 +4446,17 @@ private fun NightingaleApp(
                         }
                     },
                 )
+                }
 
                 // Drawn before the bars so their own glass reads on top of it.
-                BottomFadeScrim(
-                    withMiniPlayer = player.song != null,
-                    compactForSideRail = useSideNavRail,
-                    pageColor = chromePageColor,
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                )
+                if (!isExploreFeedVisible) {
+                    BottomFadeScrim(
+                        withMiniPlayer = player.song != null,
+                        compactForSideRail = useSideNavRail,
+                        pageColor = chromePageColor,
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    )
+                }
 
                 // Whichever bar is drawing reports its height here, for the
                 // guard to read at layout — never in composition, see the guard.
@@ -4430,7 +4479,7 @@ private fun NightingaleApp(
                     onTabSelected = onTabSelected,
                     onActiveTabTap = onActiveTabTap,
                     navBarScroll = navBarScroll,
-                    song = player.song,
+                    song = if (isExploreFeedVisible) null else player.song,
                     queue = player.queue,
                     queueIndex = player.queueIndex,
                     isPlaying = player.isPlaying,
@@ -4453,7 +4502,6 @@ private fun NightingaleApp(
                     onHeightChanged = { floatingBarsHeight.intValue = it },
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
-                }
             }
 
         }
@@ -6503,11 +6551,12 @@ private object PlayerSheetShape : Shape {
         Outline.Rectangle(Rect(0f, -size.height, size.width, size.height))
 }
 
-private const val TAB_HOME = 0
-private const val TAB_EXPLORE = 1
-private const val TAB_RADIO = 2
-private const val TAB_LIBRARY = 3
-private const val TAB_SEARCH = 4
+private const val TAB_EXPLORE_FEED = 0
+private const val TAB_HOME = 1
+private const val TAB_EXPLORE = 2
+private const val TAB_RADIO = 3
+private const val TAB_LIBRARY = 4
+private const val TAB_SEARCH = 5
 
 /**
  * Smoothly scroll a LazyList back to the top with eased deceleration.
