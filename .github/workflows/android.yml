@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-build
+  cancel-in-progress: true
+
 env:
   # Sentry Gradle plugin reads these from the environment. The token is
   # optional: when it is absent, the plugin skips source/mapping uploads.
@@ -40,7 +44,7 @@ jobs:
           - **Android 手机 / 平板 / 折叠屏（正式签名 Release）**：\`Nightingale-Music-arm64-v8a.apk\` / \`universal\` / \`armeabi-v7a\` / \`x86_64\`（支持超宽屏侧栏、主界面自适应动态流光背景、Apple Music & 国内动态封面、专业智能音效台与内置手表同步）
           - **Android TV 电视版（最低支持 Android 4.4 / API 19，正式签名 Release）**：\`Nightingale-Music-TV-android4.4+.apk\`（纯原生 60 FPS 极速引擎，支持遥控器焦点、扫码登录与全屏同步歌词）
           - **Windows 桌面端**：\`Nightingale-Music-1.22-windows-x64-setup.exe\`（内置运行环境与解码器，双击直接安装）
-          - **Linux 桌面端**：\`Nightingale-Music-1.22-linux-amd64.deb\`（Debian/Ubuntu/Deepin）与 \`Nightingale-Music-1.22-linux-x86_64.AppImage\`（通用免安装运行）"
+          - **Linux 桌面端**：\`Nightingale-Music-1.22-linux-amd64.deb\`（Debian/Ubuntu/Deepin）、\`Nightingale-Music-1.22-linux-x86_64.pkg.tar.zst\`（Arch Linux / Manjaro / EndeavourOS 原生 \`pacman -U\` 一键安装）与 \`Nightingale-Music-1.22-linux-x86_64.AppImage\`（通用免安装运行）"
           if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
             gh release edit "$TAG" -R "${{ github.repository }}" --notes "$NOTES"
           else
@@ -157,7 +161,7 @@ jobs:
           gh release upload "v1.22-nightingale" "release-windows/Nightingale-Music-1.22-windows-x64-setup.exe" --clobber
 
   build-linux:
-    name: Build & Release Linux Installers (.deb & .AppImage)
+    name: Build & Release Linux Installers (.deb, .pkg.tar.zst & .AppImage)
     needs: [prepare-release]
     runs-on: ubuntu-latest
 
@@ -185,7 +189,7 @@ jobs:
       - name: Build Linux .deb Installer & App Image
         run: ./gradlew :desktop:packageDeb :desktop:createDistributable -PskipAndroid=true --no-daemon
 
-      - name: Package & Upload Linux .deb and .AppImage to GitHub Release
+      - name: Package & Upload Linux .deb, Arch .pkg.tar.zst and .AppImage to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -223,9 +227,26 @@ jobs:
           ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run "$APPDIR" \
             release-linux/Nightingale-Music-1.22-linux-x86_64.AppImage
           chmod +x release-linux/Nightingale-Music-1.22-linux-x86_64.AppImage
+
+          # Build native Arch Linux .pkg.tar.zst via official makepkg
+          ARCH_BUILD="build-arch"
+          rm -rf "$ARCH_BUILD"
+          mkdir -p "$ARCH_BUILD/app"
+          cp packaging/arch/PKGBUILD "$ARCH_BUILD/PKGBUILD"
+          cp -a "$APP_SRC/." "$ARCH_BUILD/app/"
+          cp desktop/src/main/resources/icon.png "$ARCH_BUILD/icon.png"
+          cp LICENSE "$ARCH_BUILD/LICENSE"
+          cp NOTICE.md "$ARCH_BUILD/NOTICE.md"
+          docker run --rm -v "$PWD/$ARCH_BUILD:/work" archlinux:base-devel \
+            bash -c 'useradd -m builder && chown -R builder:builder /work && su builder -c "cd /work && makepkg -f --nodeps"'
+          ARCH_PKG=$(find "$ARCH_BUILD" -maxdepth 1 -name '*.pkg.tar.zst' | head -n 1)
+          if [ -z "$ARCH_PKG" ]; then echo "No Arch .pkg.tar.zst generated!"; exit 1; fi
+          cp "$ARCH_PKG" release-linux/Nightingale-Music-1.22-linux-x86_64.pkg.tar.zst
+
           ls -lh release-linux/
 
           gh release upload "v1.22-nightingale" \
             release-linux/Nightingale-Music-1.22-linux-amd64.deb \
+            release-linux/Nightingale-Music-1.22-linux-x86_64.pkg.tar.zst \
             release-linux/Nightingale-Music-1.22-linux-x86_64.AppImage \
             --clobber
