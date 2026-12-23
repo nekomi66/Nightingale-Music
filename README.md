@@ -49,6 +49,9 @@
 - 崩溃诊断使用 Sentry，**默认开启**，可以在设置里关掉；禁用默认 PII、自动会话跟踪与 NDK 上报，发送前会清空 request、user 和 breadcrumbs。
 - 运行期会收集未捕获异常；可恢复的播放错误只写诊断日志，恢复耗尽才记录业务告警，自动签到的常规业务失败不再当成 Sentry 错误。第三方 HTTP 5xx 不会被 Sentry 的 OkHttp 拦截器误报。之前那批 `[BugAudit]` 是审计事件，和运行期收集不是一回事。
 - 账号 Cookie 与会话信息保存在应用私有加密存储中。
+- 内置更新器每次冷启动检查 GitHub Releases，按 ABI 选择手机 APK 并校验大小与
+  SHA-256；更新请求会从多个 DoH 线路中自动选择最快可用线路，详见
+  [`docs/UPDATE_STRATEGY.md`](./docs/UPDATE_STRATEGY.md)。
 
 ---
 

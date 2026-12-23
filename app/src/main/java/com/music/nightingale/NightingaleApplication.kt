@@ -140,6 +140,14 @@ class NightingaleApplication : Application(), SingletonImageLoader.Factory, Conf
             CoroutineScope(Dispatchers.IO).launch {
                 runCatching { com.music.nightingale.data.domestic.AutoCheckInManager.runIfDue() }
             }
+            // Every cold start checks GitHub Releases, independently of the
+            // potentially long auto check-in run above.
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching {
+                    com.music.nightingale.data.AppUpdateChecker.clearCache(this@NightingaleApplication)
+                    com.music.nightingale.data.AppUpdateChecker.check()
+                }
+            }
         }
         // Migration-safe: an old single cookie becomes the first encrypted
         // session, while newer installs restore the profile the listener chose.

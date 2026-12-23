@@ -74,5 +74,7 @@ jobs:
             --tests com.music.nightingale.SourceResolverFailureReasonTest \
             --tests com.music.nightingale.PlaybackFailureMessageTest \
             --tests com.music.nightingale.StreamChoiceTest \
-            --tests com.music.nightingale.KuGouTest
+            --tests com.music.nightingale.KuGouTest \
+            --tests com.music.nightingale.UpdateAssetSelectionTest \
+            --tests com.music.nightingale.UpdateDnsTest
           ./gradlew :app:compileProdReleaseKotlin :tv:compileReleaseKotlin --no-daemon --console=plain

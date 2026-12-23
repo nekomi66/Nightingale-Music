@@ -12,6 +12,7 @@
 - **网易云 / Bilibili / 播放**：网易云账号切换清空旧签到日、并行尝试音质并调整首流预算；Bilibili 保留备用 CDN 并做 Dolby 解码门控；播放 403 恢复按媒体 ID 清理 StreamChoice，解析保留最终失败原因。
 - **自动签到**：手动强制签到仍尊重平台开关，Worker 区分可重试失败并返回重试；汽水不再用纯 HTTP 伪造广告 VIP 领取，只校验真实权益。
 - **Sentry**：过滤第三方 OkHttp 5xx 的 Sentry 传输噪声；可恢复播放错误不再包装成 IllegalStateException 上报；自动签到常规业务失败不再作为 Sentry 错误；崩溃上报开启前增加确认对话框。
+- **内置更新器**：按当前 `Nightingale-Music-<abi>.apk` 命名正确选择设备 ABI 并排除 TV 包，修正 `-nightingale` tag 被误判为预发布的问题；改为每次冷启动检查，更新请求自动在多个 DoH 线路中选择最快可用线路并按 TCP 延迟排序（失败回退系统 DNS）。完整策略见 `docs/UPDATE_STRATEGY.md`。
 - **版本**：升级为 `1.20`（versionCode 120），发布标签与多端安装包命名同步更新。
 
 ## v1.10.1 · 2026-12-22

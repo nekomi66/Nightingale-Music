@@ -7,18 +7,24 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.music.nightingale.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 /**
  * 夜莺音乐 ships as a sideloaded APK off GitHub Releases rather than through
@@ -61,6 +67,33 @@ object AppUpdateChecker {
     private val _available = MutableStateFlow<UpdateInfo?>(null)
     val available = _available.asStateFlow()
 
+    private val _checking = MutableStateFlow(false)
+    val checking = _checking.asStateFlow()
+
+    private val _lastCheckError = MutableStateFlow<String?>(null)
+    val lastCheckError = _lastCheckError.asStateFlow()
+
+    private val checkMutex = Mutex()
+
+    private val updateDns: UpdateDns by lazy { defaultUpdateDns() }
+
+    private val updateApiClient: OkHttpClient by lazy {
+        Http.transportClient.newBuilder()
+            .dns(updateDns)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(25, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val updateDownloadClient: OkHttpClient by lazy {
+        Http.transportClient.newBuilder()
+            .dns(updateDns)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .build()
+    }
+
     /** Where this update's APK download currently stands, for the dialog's progress row. */
     sealed interface DownloadState {
         data object Idle : DownloadState
@@ -76,28 +109,62 @@ object AppUpdateChecker {
     @Volatile
     private var downloadCancelled = false
 
+    /**
+     * Checks the latest stable GitHub release. Safe to call on every app start:
+     * callers are serialized, failures are recorded instead of thrown, and a
+     * successful "up to date" answer clears any stale availability state.
+     */
     suspend fun check() = withContext(Dispatchers.IO) {
-        runCatching {
-            val request = Request.Builder().url(LATEST_RELEASE_URL).build()
-            val body = Http.client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) null else response.body?.string()
-            } ?: return@runCatching
-            val release = json.parseToJsonElement(body) as? JsonObject ?: return@runCatching
-            val tag = release["tag_name"]?.jsonPrimitive?.contentOrNull ?: return@runCatching
-            val url = release["html_url"]?.jsonPrimitive?.contentOrNull ?: return@runCatching
-            val asset = selectUpdateApk(release, Build.SUPPORTED_ABIS.toList(), BuildConfig.UPDATE_APK_PREFIX)
-            val notes = release["body"]?.jsonPrimitive?.contentOrNull
-            val latest = tag.removePrefix("v")
-            if (isNewer(latest, BuildConfig.VERSION_NAME)) {
-                _available.value = UpdateInfo(
-                    version = latest,
-                    releaseUrl = url,
-                    apkUrl = asset?.url,
-                    apkSha256 = asset?.sha256,
-                    apkSize = asset?.size,
-                    notes = notes,
-                )
+        checkMutex.withLock {
+            _checking.value = true
+            try {
+                val release = fetchLatestRelease()
+                if (release == null) {
+                    _available.value = null
+                    _lastCheckError.value = null
+                    return@withLock
+                }
+                val tag = release["tag_name"]?.jsonPrimitive?.contentOrNull
+                    ?: error("release has no tag_name")
+                val url = release["html_url"]?.jsonPrimitive?.contentOrNull
+                    ?: error("release has no html_url")
+                val version = normalizeReleaseVersion(tag)
+                val asset = selectUpdateApk(release, Build.SUPPORTED_ABIS.toList(), BuildConfig.UPDATE_APK_PREFIX)
+                val notes = release["body"]?.jsonPrimitive?.contentOrNull
+                if (version.isNotBlank() && isNewer(version, BuildConfig.VERSION_NAME)) {
+                    _available.value = UpdateInfo(
+                        version = version,
+                        releaseUrl = url,
+                        apkUrl = asset?.url,
+                        apkSha256 = asset?.sha256,
+                        apkSize = asset?.size,
+                        notes = notes,
+                    )
+                } else {
+                    _available.value = null
+                }
+                _lastCheckError.value = null
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _lastCheckError.value = error.message?.takeIf { it.isNotBlank() } ?: "检查更新失败"
+            } finally {
+                _checking.value = false
             }
+        }
+    }
+
+    private fun fetchLatestRelease(): JsonObject? {
+        val request = Request.Builder().url(LATEST_RELEASE_URL).build()
+        updateApiClient.newCall(request).execute().use { response ->
+            if (response.code == 404) return null
+            if (!response.isSuccessful) {
+                throw IOException("GitHub API HTTP ${response.code}")
+            }
+            val body = response.body?.string().orEmpty()
+            if (body.isBlank()) throw IOException("GitHub API returned empty body")
+            return json.parseToJsonElement(body) as? JsonObject
+                ?: throw IOException("GitHub API returned invalid JSON")
         }
     }
 
@@ -113,23 +180,18 @@ object AppUpdateChecker {
 
     /**
      * One release carries the phone app and the TV app, each as a universal
-     * APK plus per-ABI splits:
+     * APK plus per-ABI splits. The same release is also served to users on
+     * older naming conventions:
      *
-     *     Nightingale-v1.8.apk     Nightingale-v1.8_arm64-v8a.apk     ...
-     *     NightingaleTV-v1.8.apk   NightingaleTV-v1.8_arm64-v8a.apk   ...
+     *     Nightingale-Music-arm64-v8a.apk   (current)
+     *     Nightingale-Music-universal.apk   (current)
+     *     Nightingale-Music-TV-android4.4+.apk (TV, never for the phone)
+     *     Nightingale-v1.9.1_arm64-v8a.apk  (legacy)
+     *     Nightingale-v1.9.1.apk            (legacy universal)
      *
-     * so this app's APKs are the ones named with its own
-     * [BuildConfig.UPDATE_APK_PREFIX] — "Nightingale-" never matches a TV file,
-     * since the prefix ends at the hyphen. The universal build (no `_ABI`
-     * suffix) is taken first, as it installs anywhere; failing that, the split
-     * for this device's ABI. A release with neither leaves
-     * [UpdateInfo.apkUrl] null and the UI falls back to opening the releases
-     * page.
-     */
-    /**
-     * Pick this device's APK: its own ABI split first, then the universal file.
-     * Every asset's published digest and size travel with it so the download
-     * can be verified before the installer sees it.
+     * Pick this device's own ABI split first, then the universal file. A TV
+     * APK is never a fallback, and a release with no phone APK returns null so
+     * the dialog opens the releases page instead of installing the wrong file.
      */
     internal fun selectUpdateApk(
         release: JsonObject,
@@ -153,13 +215,38 @@ object AppUpdateChecker {
             }
             .orEmpty()
 
+        val phoneApks = apks.filterNot { isTvAsset(it.name) }
         supportedAbis.forEach { abi ->
-            apks.firstOrNull { it.name.substringBeforeLast('.').endsWith("_$abi", ignoreCase = true) }
-                ?.let { return it }
+            phoneApks.firstOrNull { matchesUpdateAbi(it.name, abi) }?.let { return it }
         }
-        return apks.firstOrNull { asset ->
-            asset.name.substringBeforeLast('.').substringAfter(prefix).none { it == '_' }
+        return phoneApks.firstOrNull { isUniversalUpdateApk(it.name, prefix) }
+    }
+
+    private fun isTvAsset(name: String): Boolean =
+        name.contains("-TV-", ignoreCase = true) ||
+            name.startsWith("NightingaleTV", ignoreCase = true)
+
+    internal fun matchesUpdateAbi(name: String, abi: String): Boolean {
+        if (abi.isBlank()) return false
+        val stem = name.substringBeforeLast('.')
+        return stem.endsWith("_$abi", ignoreCase = true) ||
+            stem.endsWith("-$abi", ignoreCase = true)
+    }
+
+    internal fun isUniversalUpdateApk(name: String, prefix: String): Boolean {
+        val stem = name.substringBeforeLast('.')
+        if (stem.endsWith("-universal", ignoreCase = true) ||
+            stem.endsWith("_universal", ignoreCase = true)
+        ) {
+            return true
         }
+        // Legacy universal name: Nightingale-v1.9.1.apk. Requiring the "v"
+        // plus no underscore keeps a legacy ABI split from being mistaken for
+        // universal when the device's ABI is not present.
+        val tail = stem.substringAfter(prefix, "")
+        return tail.startsWith("v") &&
+            tail.drop(1).firstOrNull()?.isDigit() == true &&
+            !tail.contains('_')
     }
 
     /**
@@ -183,7 +270,7 @@ object AppUpdateChecker {
             val request = Request.Builder().url(url).build()
             val digest = MessageDigest.getInstance("SHA-256")
             var readTotal = 0L
-            Http.client.newCall(request).execute().use { response ->
+            updateDownloadClient.newCall(request).execute().use { response ->
                 check(response.isSuccessful) { "Download failed: HTTP ${response.code}" }
                 val body = response.body ?: error("Empty download body")
                 val total = body.contentLength().takeIf { it > 0 }
@@ -300,9 +387,19 @@ object AppUpdateChecker {
     /** A version split into its numeric dotted parts and whether it carries a "-suffix" (e.g. "-beta2"). */
     private data class ParsedVersion(val parts: List<Int>, val isPreRelease: Boolean)
 
+    internal fun normalizeReleaseVersion(raw: String): String {
+        var value = raw.trim()
+        if (value.startsWith("v", ignoreCase = true)) value = value.substring(1)
+        if (value.endsWith("-nightingale", ignoreCase = true)) {
+            value = value.dropLast("-nightingale".length)
+        }
+        return value
+    }
+
     private fun parseVersion(raw: String): ParsedVersion {
-        val dash = raw.indexOf('-')
-        val base = if (dash >= 0) raw.substring(0, dash) else raw
+        val normalized = normalizeReleaseVersion(raw)
+        val dash = normalized.indexOf('-')
+        val base = if (dash >= 0) normalized.substring(0, dash) else normalized
         return ParsedVersion(base.split(".").map { it.toIntOrNull() ?: 0 }, dash >= 0)
     }
 
@@ -314,7 +411,7 @@ object AppUpdateChecker {
      * the tag it was testing toward. Without this, a beta and the release it
      * matches compare equal and testers never get nudged onto the real build.
      */
-    private fun isNewer(latest: String, current: String): Boolean {
+    internal fun isNewer(latest: String, current: String): Boolean {
         val l = parseVersion(latest)
         val c = parseVersion(current)
         for (i in 0 until maxOf(l.parts.size, c.parts.size)) {
