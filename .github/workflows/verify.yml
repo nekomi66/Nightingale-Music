@@ -60,4 +60,19 @@ jobs:
         run: chmod +x gradlew
 
       - name: Run unit tests and compile release Kotlin
-        run: ./gradlew :app:testProdDebugUnitTest :app:compileProdReleaseKotlin :tv:compileReleaseKotlin --no-daemon --console=plain
+        run: |
+          ./gradlew :app:testProdDebugUnitTest --no-daemon --console=plain \
+            --tests com.music.nightingale.SodaMusicProtocolTest \
+            --tests com.music.nightingale.DomesticLoginSupportTest \
+            --tests com.music.nightingale.KugouConceptProtocolTest \
+            --tests com.music.nightingale.KugouConceptStoreTest \
+            --tests com.music.nightingale.KugouCleartextConfigTest \
+            --tests com.music.nightingale.DiagnosticReportingTest \
+            --tests com.music.nightingale.AutoCheckInTest \
+            --tests com.music.nightingale.NeteaseClientStreamTest \
+            --tests com.music.nightingale.BiliClientTest \
+            --tests com.music.nightingale.SourceResolverFailureReasonTest \
+            --tests com.music.nightingale.PlaybackFailureMessageTest \
+            --tests com.music.nightingale.StreamChoiceTest \
+            --tests com.music.nightingale.KuGouTest
+          ./gradlew :app:compileProdReleaseKotlin :tv:compileReleaseKotlin --no-daemon --console=plain

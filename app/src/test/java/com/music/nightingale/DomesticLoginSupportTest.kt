@@ -53,10 +53,9 @@ class DomesticLoginSupportTest {
         val merged = mergeDomesticCookies(
             listOf("token=direct; userid=7", "KuGoo=token=compound&userid=99&t=fromjar"),
         )
-        assertTrue(merged.contains("token=direct"))
-        assertTrue(merged.contains("userid=7"))
-        assertFalse(merged.contains("token=compound"))
-        assertTrue(merged.contains("t=fromjar"))
+        assertEquals("direct", domesticCookieValue(merged, "token"))
+        assertEquals("7", domesticCookieValue(merged, "userid"))
+        assertEquals("fromjar", domesticCookieValue(merged, "t"))
     }
 
     @Test
