@@ -38,6 +38,10 @@ object SodaMusicStore {
     private const val KEY_LAST_DAY = "last_day"
     private const val KEY_LAST_MSG = "last_msg"
     private const val KEY_IID = "install_id"
+    private const val KEY_DEVICE_ID = "device_id"
+    private const val KEY_CDID = "cdid"
+    private const val KEY_DEVICE_TOKEN = "device_token"
+    private const val KEY_SSID = "ssid"
 
     private var prefs: SharedPreferences? = null
 
@@ -49,6 +53,10 @@ object SodaMusicStore {
         val lastCheckInDay: String = "",
         val lastCheckInMessage: String = "",
         val installId: String = "",
+        val deviceId: String = "",
+        val cdid: String = "",
+        val deviceToken: String = "",
+        val ssid: String = "",
     ) {
         val isLoggedIn: Boolean
             get() = sodaIsSessionCookie(cookie)
@@ -70,6 +78,10 @@ object SodaMusicStore {
             lastCheckInDay = store.getString(KEY_LAST_DAY, "").orEmpty(),
             lastCheckInMessage = store.getString(KEY_LAST_MSG, "").orEmpty(),
             installId = store.getString(KEY_IID, "").orEmpty(),
+            deviceId = store.getString(KEY_DEVICE_ID, "").orEmpty(),
+            cdid = store.getString(KEY_CDID, "").orEmpty(),
+            deviceToken = store.getString(KEY_DEVICE_TOKEN, "").orEmpty(),
+            ssid = store.getString(KEY_SSID, "").orEmpty(),
         )
     }
 
@@ -118,6 +130,40 @@ object SodaMusicStore {
         return value.toString()
     }
 
+    /** Stable desktop-client cdid used by the official device registration payload. */
+    fun cdid(): String {
+        val existing = _state.value.cdid
+        if (existing.isNotBlank()) return existing
+        val generated = java.util.UUID.randomUUID().toString()
+        _state.value = _state.value.copy(cdid = generated)
+        prefs?.edit()?.putString(KEY_CDID, generated)?.apply()
+        return generated
+    }
+
+    fun saveDeviceIdentity(
+        deviceId: String,
+        installId: String,
+        cdid: String,
+        deviceToken: String,
+        ssid: String,
+    ) {
+        val next = _state.value.copy(
+            deviceId = deviceId.trim(),
+            installId = installId.trim(),
+            cdid = cdid.trim(),
+            deviceToken = deviceToken.trim(),
+            ssid = ssid.trim(),
+        )
+        _state.value = next
+        prefs?.edit()
+            ?.putString(KEY_DEVICE_ID, next.deviceId)
+            ?.putString(KEY_IID, next.installId)
+            ?.putString(KEY_CDID, next.cdid)
+            ?.putString(KEY_DEVICE_TOKEN, next.deviceToken)
+            ?.putString(KEY_SSID, next.ssid)
+            ?.apply()
+    }
+
     fun setAutoCheckInEnabled(enabled: Boolean) {
         _state.value = _state.value.copy(autoCheckInEnabled = enabled)
         prefs?.edit()?.putBoolean(KEY_AUTO_CHECKIN, enabled)?.apply()
@@ -137,15 +183,26 @@ object SodaMusicStore {
     }
 
     fun clear() {
-        val auto = _state.value.autoCheckInEnabled
-        val installId = _state.value.installId
-        _state.value = Config(autoCheckInEnabled = auto, installId = installId)
+        val old = _state.value
+        val auto = old.autoCheckInEnabled
+        _state.value = Config(
+            autoCheckInEnabled = auto,
+            installId = old.installId,
+            deviceId = old.deviceId,
+            cdid = old.cdid,
+            deviceToken = old.deviceToken,
+            ssid = old.ssid,
+        )
         // Keep the user's switch across clears; the old `clear()` reset it
         // to the default on the next launch.
         prefs?.edit()
             ?.clear()
             ?.putBoolean(KEY_AUTO_CHECKIN, auto)
-            ?.putString(KEY_IID, installId)
+            ?.putString(KEY_IID, old.installId)
+            ?.putString(KEY_DEVICE_ID, old.deviceId)
+            ?.putString(KEY_CDID, old.cdid)
+            ?.putString(KEY_DEVICE_TOKEN, old.deviceToken)
+            ?.putString(KEY_SSID, old.ssid)
             ?.apply()
         SodaMusicClient.resetFeedState()
     }
@@ -249,6 +306,8 @@ data class SodaQrLoginHandle(
     val cookies: Map<String, String>,
     val initialCookies: Map<String, String> = cookies,
     val expiresAtSec: Long = 0L,
+    val deviceId: String = "",
+    val cdid: String = "",
 )
 
 data class SodaQrCreateResult(
@@ -282,7 +341,8 @@ object SodaMusicClient {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     private const val LUNA_UA =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) SodaMusic/3.7.0 Chrome/120.0.0.0 Safari/537.36"
-    private const val PC_UA = "LunaPC/3.0.0(290101097)"
+    private const val PC_UA = "LunaPC/3.7.0(official)"
+    private const val PASSPORT_UA = "LunaPC/3.7.0(official)"
     private const val APP_UA = "Luna/19.1.0 Android"
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val BEIJING_ZONE = ZoneId.of("Asia/Shanghai")
@@ -324,12 +384,44 @@ object SodaMusicClient {
         jsonBody: String? = null,
         hostOverride: String? = null,
         cookieOverride: String? = null,
-        userAgent: String = LUNA_UA,
+        userAgent: String = PC_UA,
     ): LunaResult {
         val base = hostOverride ?: apiBase()
+        // The official PC client sends its device identity and version on
+        // every non-H5 request. Missing these fields is what made search and
+        // post-login /luna/pc/me look like a suspicious old client.
+        val common = if (path.startsWith("/luna/h5/")) {
+            emptyMap()
+        } else {
+            val current = SodaMusicStore.state.value
+            linkedMapOf(
+                "aid" to SODA_AID,
+                "app_name" to "luna_pc",
+                "region" to "cn",
+                "geo_region" to "cn",
+                "os_region" to "cn",
+                "sim_region" to "",
+                "device_id" to current.deviceId,
+                "cdid" to SodaMusicStore.cdid(),
+                "iid" to SodaMusicStore.installId(),
+                "version_name" to "3.7.0",
+                "version_code" to "3.7.0",
+                "channel" to "official",
+                "build_mode" to "master",
+                "network_carrier" to "",
+                "ac" to "wifi",
+                "tz_name" to "Asia/Shanghai",
+                "resolution" to "",
+                "device_platform" to "windows",
+                "device_type" to "Windows",
+                "os_version" to "Windows 10 Pro",
+                "fp" to current.deviceId,
+            )
+        }
+        val mergedQuery = common + query
         val url = runCatching {
             "$base$path".toHttpUrl().newBuilder().apply {
-                query.forEach { (k, v) -> addQueryParameter(k, v) }
+                mergedQuery.forEach { (k, v) -> addQueryParameter(k, v) }
             }.build()
         }.getOrElse {
             return LunaResult(null, error = "汽水音乐请求地址无效")
@@ -338,9 +430,8 @@ object SodaMusicClient {
         val reqBuilder = Request.Builder()
             .url(url)
             .header("User-Agent", userAgent)
-            .header("Referer", "https://music.douyin.com/")
-            .header("Origin", "https://music.douyin.com")
             .header("Accept", "application/json, text/plain, */*")
+            .header("x-luna-is-local-user", if (cookie.isNotBlank()) "1" else "0")
         if (cookie.isNotBlank()) {
             reqBuilder.header("Cookie", cookie)
         }
@@ -374,7 +465,7 @@ object SodaMusicClient {
         jsonBody: String? = null,
         hostOverride: String? = null,
         cookieOverride: String? = null,
-        userAgent: String = LUNA_UA,
+        userAgent: String = PC_UA,
     ): String? = executeLuna(
         path = path,
         query = query,
@@ -389,7 +480,7 @@ object SodaMusicClient {
         query: Map<String, String> = emptyMap(),
         jsonBody: String? = null,
         cookieOverride: String? = null,
-        userAgent: String = LUNA_UA,
+        userAgent: String = PC_UA,
     ): LunaResult {
         val first = executeLuna(
             path = path,
@@ -427,6 +518,7 @@ object SodaMusicClient {
         withContext(Dispatchers.IO) {
             val q = query.trim()
             if (q.isBlank()) return@withContext SodaSearchResult(emptyList())
+            ensureDeviceIdentity()
             val params = buildSodaSearchQuery(
                 query = q,
                 cursor = "0",
@@ -460,6 +552,7 @@ object SodaMusicClient {
      * The result distinguishes an empty library from an API/login error.
      */
     suspend fun getUserPlaylists(): SodaUserPlaylistsResult = withContext(Dispatchers.IO) {
+        ensureDeviceIdentity()
         val cookie = SodaMusicStore.state.value.cookie
         if (!SodaMusicStore.isLoggedIn) {
             return@withContext SodaUserPlaylistsResult(
@@ -470,7 +563,7 @@ object SodaMusicClient {
         }
         val result = lunaWithFallback(
             path = "/luna/pc/me/playlist",
-            query = buildSodaUserPlaylistsQuery(),
+            query = buildSodaUserPlaylistsQuery(SodaMusicStore.installId()),
             cookieOverride = cookie,
             userAgent = PC_UA,
         )
@@ -499,6 +592,7 @@ object SodaMusicClient {
         limit: Int = 100,
         cursor: String = "",
     ): SodaPlaylistTracksResult = withContext(Dispatchers.IO) {
+        ensureDeviceIdentity()
         val id = playlistId.trim()
         if (id.isBlank()) {
             return@withContext SodaPlaylistTracksResult(
@@ -548,6 +642,7 @@ object SodaMusicClient {
     /** Fetches Soda Music recommendation feed (`/luna/pc/feed/song-tab`: default / familiar / fresh). */
     suspend fun getRecommendationFeed(mode: String = "default", limit: Int = 20): List<SodaTrack> =
         withContext(Dispatchers.IO) {
+            ensureDeviceIdentity()
             val accountKey = sodaSessionKey(SodaMusicStore.state.value.cookie).ifBlank { "guest" }
             val key = "$accountKey|$mode"
             synchronized(feedLock) {
@@ -633,9 +728,119 @@ object SodaMusicClient {
      * - after confirmation follow trusted qishui.com/douyin.com callbacks,
      *   verify with `/luna/pc/me`, then persist via SodaMusicStore.saveCookie
      */
+    private data class SodaDeviceIdentity(
+        val deviceId: String,
+        val installId: String,
+        val cdid: String,
+    )
+
+    private data class SodaRegisteredDevice(
+        val deviceId: String,
+        val installId: String,
+        val deviceToken: String,
+        val ssid: String,
+    )
+
+    private suspend fun ensureDeviceIdentity(): SodaDeviceIdentity = withContext(Dispatchers.IO) {
+        val current = SodaMusicStore.state.value
+        val cdid = SodaMusicStore.cdid()
+        if (current.deviceId.isNotBlank() && current.installId.isNotBlank() && current.cdid.isNotBlank()) {
+            return@withContext SodaDeviceIdentity(current.deviceId, current.installId, current.cdid)
+        }
+        val registered = runCatching { registerSodaDevice(cdid) }.getOrNull()
+        val identity = if (registered != null) {
+            SodaDeviceIdentity(registered.deviceId, registered.installId, cdid)
+        } else {
+            val iid = current.installId.ifBlank { SodaMusicStore.installId() }
+            SodaDeviceIdentity(current.deviceId, iid, cdid)
+        }
+        SodaMusicStore.saveDeviceIdentity(
+            deviceId = identity.deviceId,
+            installId = identity.installId,
+            cdid = identity.cdid,
+            deviceToken = registered?.deviceToken ?: current.deviceToken,
+            ssid = registered?.ssid ?: current.ssid,
+        )
+        identity
+    }
+
+    private suspend fun registerSodaDevice(cdid: String): SodaRegisteredDevice? =
+        withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            val header = JSONObject().apply {
+                put("device_id", "")
+                put("install_id", "")
+                put("os", "Windows")
+                put("device_platform", "PC")
+                put("sdk_version", "1.0")
+                put("sdk_version_code", 1)
+                put("aid", 386088)
+                put("mc", "00:00:00:00:00:00")
+                put("channel", "official")
+                put("package", "com.soda.music")
+                put("language", "zh-CN")
+                put("app_version", "3.7.0")
+                put("os_version", "Windows 10: 10.0")
+                put("device_model", "no detected")
+                put("time_zone", "Asia/Shanghai")
+                put("tz_name", "Asia/Shanghai")
+                put("tz_offset", 0)
+                put("resolution", "no detected")
+                put("app_region", "cn")
+                put("app_language", "zh-CN")
+                put("display_name", "汽水音乐")
+                put("pc_uuid", cdid)
+                put("pc_serial", "")
+            }
+            val payload = JSONObject().apply {
+                put("header", header)
+                put("gen_time", now)
+                put("magic_tag", "ss_app_log")
+            }.toString()
+            val url = (DEFAULT_API_HOST + "/service/2/desktop/device_register/")
+                .toHttpUrl().newBuilder()
+                .addQueryParameter("aid", "386088")
+                .addQueryParameter("channel", "official")
+                .addQueryParameter("os", "Windows")
+                .addQueryParameter("os_version", "Windows 10: 10.0")
+                .addQueryParameter("device_platform", "PC")
+                .addQueryParameter("app_version", "3.7.0")
+                .build()
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", PASSPORT_UA)
+                .header("Content-Type", "application/json")
+                .post(payload.toRequestBody(JSON_MEDIA))
+                .build()
+            val text = runCatching {
+                Http.apiClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) null else response.body.string()
+                }
+            }.getOrNull() ?: return@withContext null
+            val root = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
+            val deviceId = root.optString("device_id_str").ifBlank {
+                root.optLong("device_id", 0L).takeIf { it > 0L }?.toString().orEmpty()
+            }
+            val installId = root.optString("install_id_str").ifBlank {
+                root.optLong("install_id", 0L).takeIf { it > 0L }?.toString().orEmpty()
+            }
+            if (deviceId.isBlank() || installId.isBlank()) return@withContext null
+            SodaRegisteredDevice(
+                deviceId = deviceId,
+                installId = installId,
+                deviceToken = root.optString("device_token"),
+                ssid = root.optString("ssid"),
+            )
+        }
+
     suspend fun createQrLogin(): SodaQrCreateResult = withContext(Dispatchers.IO) {
-        val iid = SodaMusicStore.installId()
-        val url = buildSodaQrCreateUrl(iid)
+        val identity = ensureDeviceIdentity()
+        val iid = identity.installId
+        val url = buildSodaQrCreateUrl(
+            iid = iid,
+            deviceId = identity.deviceId,
+            cdid = identity.cdid,
+        )
         val response = passportRequest(url, emptyMap())
         val jar = sodaAbsorbCookies(emptyMap(), response.setCookies, System.currentTimeMillis())
         val parsed = parseSodaQrCreateResponse(response.body)
@@ -654,6 +859,8 @@ object SodaMusicClient {
                 cookies = jar,
                 initialCookies = jar,
                 expiresAtSec = parsed.expireAtSec,
+                deviceId = identity.deviceId,
+                cdid = identity.cdid,
             ),
         )
     }
@@ -666,7 +873,11 @@ object SodaMusicClient {
      */
     suspend fun pollQrLogin(handle: SodaQrLoginHandle): SodaQrPollResult = withContext(Dispatchers.IO) {
         var cookies = handle.cookies
-        val pollUrl = buildSodaQrPollUrl(handle.iid)
+        val pollUrl = buildSodaQrPollUrl(
+            iid = handle.iid,
+            deviceId = handle.deviceId,
+            cdid = handle.cdid,
+        )
         val form = buildSodaQrPollForm(handle.token)
         val response = passportRequest(pollUrl, cookies, form)
         cookies = sodaAbsorbCookies(cookies, response.setCookies, System.currentTimeMillis())
@@ -746,7 +957,7 @@ object SodaMusicClient {
         val builder = Request.Builder()
             .url(url)
             .header("Accept", "application/json")
-            .header("User-Agent", WEB_UA)
+            .header("User-Agent", PASSPORT_UA)
         if (cookies.isNotEmpty()) builder.header("Cookie", sodaCookieHeader(cookies))
         if (form != null) {
             val body = FormBody.Builder().apply {
@@ -778,16 +989,41 @@ object SodaMusicClient {
         cookie: String = SodaMusicStore.state.value.cookie,
     ): SodaSession? = withContext(Dispatchers.IO) {
         if (cookie.isBlank()) return@withContext null
+        ensureDeviceIdentity()
         val raw = requestLuna(
             path = "/luna/pc/me",
-            query = mapOf("aid" to "386088"),
+            query = buildMap {
+                put("aid", "386088")
+                SodaMusicStore.state.value.let { device ->
+                    if (device.deviceId.isNotBlank()) put("device_id", device.deviceId)
+                    if (device.installId.isNotBlank()) put("iid", device.installId)
+                    if (device.cdid.isNotBlank()) put("cdid", device.cdid)
+                }
+                put("device_platform", "PC")
+                put("version_code", "3.7.0")
+                put("version_name", "3.7.0")
+                put("channel", "official")
+                put("os", "Windows")
+            },
             cookieOverride = cookie,
             userAgent = PC_UA,
         ) ?: run {
             currentCoroutineContext().ensureActive()
             requestLuna(
                 path = "/luna/pc/me",
-                query = mapOf("aid" to "386088"),
+                query = buildMap {
+                    put("aid", "386088")
+                    SodaMusicStore.state.value.let { device ->
+                        if (device.deviceId.isNotBlank()) put("device_id", device.deviceId)
+                        if (device.installId.isNotBlank()) put("iid", device.installId)
+                        if (device.cdid.isNotBlank()) put("cdid", device.cdid)
+                    }
+                    put("device_platform", "PC")
+                    put("version_code", "3.7.0")
+                    put("version_name", "3.7.0")
+                    put("channel", "official")
+                    put("os", "Windows")
+                },
                 hostOverride = FALLBACK_API_HOST,
                 cookieOverride = cookie,
                 userAgent = PC_UA,

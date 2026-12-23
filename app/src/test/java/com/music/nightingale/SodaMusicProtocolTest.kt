@@ -64,14 +64,24 @@ class SodaMusicProtocolTest {
 
     @Test
     fun `qr urls and poll form pin iid is_new_login and is_frontier`() {
-        val create = buildSodaQrCreateUrl("iid-1")
+        val create = buildSodaQrCreateUrl("iid-1", deviceId = "dev-1", cdid = "cdid-1")
         assertTrue(create.startsWith("https://api.qishui.com/passport/web/get_qrcode/?"))
         assertTrue(create.contains("iid=iid-1"))
+        assertTrue(create.contains("device_id=dev-1"))
+        assertTrue(create.contains("cdid=cdid-1"))
+        assertTrue(create.contains("device_platform=PC"))
+        assertTrue(create.contains("version_name=3.7.0"))
+        assertTrue(create.contains("passport_jssdk_version=4.2.3"))
+        assertTrue(create.contains("passport_jssdk_type=lite"))
+        assertTrue(create.contains("account_sdk_source=web"))
         assertTrue(create.contains("is_new_login=1"))
 
-        val poll = buildSodaQrPollUrl("iid-1")
+        val poll = buildSodaQrPollUrl("iid-1", deviceId = "dev-1", cdid = "cdid-1")
         assertTrue(poll.startsWith("https://api.qishui.com/passport/web/check_qrconnect/?"))
         assertTrue(poll.contains("iid=iid-1"))
+        assertTrue(poll.contains("device_id=dev-1"))
+        assertTrue(poll.contains("cdid=cdid-1"))
+        assertTrue(poll.contains("account_sdk_source=web"))
 
         val form = buildSodaQrPollForm("tok123")
         assertEquals("true", form["is_frontier"])

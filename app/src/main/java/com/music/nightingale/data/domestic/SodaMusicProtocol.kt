@@ -143,12 +143,19 @@ internal fun parseSodaApiError(body: String): SodaApiError? =
 // QR login: passport request construction, cookie jar, status mapping
 // ---------------------------------------------------------------------------
 
-/** `iid` is pinned when the QR is created and reused for every poll. */
-fun buildSodaQrCreateUrl(iid: String, base: String = SODA_API_BASE): String =
+/** `iid`, device id and cdid are pinned when the QR is created and reused for every poll. */
+fun buildSodaQrCreateUrl(
+    iid: String,
+    base: String = SODA_API_BASE,
+    deviceId: String = "",
+    cdid: String = "",
+): String =
     sodaPassportUrl(
         base = base,
         path = SODA_QR_CREATE_PATH,
         iid = iid,
+        deviceId = deviceId,
+        cdid = cdid,
         extra = linkedMapOf(
             "next" to base.trimEnd('/'),
             "need_logo" to "false",
@@ -157,11 +164,18 @@ fun buildSodaQrCreateUrl(iid: String, base: String = SODA_API_BASE): String =
         ),
     )
 
-fun buildSodaQrPollUrl(iid: String, base: String = SODA_API_BASE): String =
+fun buildSodaQrPollUrl(
+    iid: String,
+    base: String = SODA_API_BASE,
+    deviceId: String = "",
+    cdid: String = "",
+): String =
     sodaPassportUrl(
         base = base,
         path = SODA_QR_POLL_PATH,
         iid = iid,
+        deviceId = deviceId,
+        cdid = cdid,
     )
 
 fun buildSodaQrPollForm(token: String): Map<String, String> = linkedMapOf(
@@ -179,14 +193,28 @@ private fun sodaPassportUrl(
     base: String,
     path: String,
     iid: String,
+    deviceId: String,
+    cdid: String,
     extra: Map<String, String> = emptyMap(),
 ): String {
     val builder = base.trimEnd('/').toHttpUrlOrNull()?.newBuilder()?.encodedPath(path)
         ?: error("Invalid Soda passport base: $base")
-    builder.addQueryParameter("passport_jssdk_version", "2.4.13")
-    builder.addQueryParameter("passport_jssdk_type", "normal")
+    // Official desktop web/PC passport parameters (checked against the 2026
+    // reference client): the server rejects missing account_sdk_source or an
+    // outdated jssdk version as risk control / version too low.
+    builder.addQueryParameter("passport_jssdk_version", "4.2.3")
+    builder.addQueryParameter("passport_jssdk_type", "lite")
     builder.addQueryParameter("is_from_ttaccountsdk", "1")
+    builder.addQueryParameter("account_sdk_source", "web")
     builder.addQueryParameter("aid", SODA_AID)
+    builder.addQueryParameter("device_id", deviceId)
+    builder.addQueryParameter("cdid", cdid)
+    builder.addQueryParameter("device_platform", "PC")
+    builder.addQueryParameter("version_code", "3.7.0")
+    builder.addQueryParameter("version_name", "3.7.0")
+    builder.addQueryParameter("channel", "official")
+    builder.addQueryParameter("os", "Windows")
+    builder.addQueryParameter("language", "zh")
     builder.addQueryParameter("iid", iid)
     extra.forEach { (key, value) -> builder.addQueryParameter(key, value) }
     return builder.build().toString()
@@ -421,9 +449,9 @@ fun buildSodaH5TrackQuery(trackId: String): Map<String, String> = linkedMapOf(
     "device_platform" to "web",
 )
 
-fun buildSodaUserPlaylistsQuery(): Map<String, String> = linkedMapOf(
+fun buildSodaUserPlaylistsQuery(iid: String = SODA_DEFAULT_IID): Map<String, String> = linkedMapOf(
     "aid" to SODA_AID,
-    "iid" to SODA_DEFAULT_IID,
+    "iid" to iid,
     "version_code" to "30020100",
 )
 

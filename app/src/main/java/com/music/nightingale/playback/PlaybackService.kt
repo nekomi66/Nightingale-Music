@@ -18,7 +18,6 @@ import com.music.nightingale.data.TelemetryProvenance
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import android.util.Log
-import com.music.nightingale.data.DiagnosticReporting
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.DeviceInfo
@@ -4908,15 +4907,16 @@ class PlaybackService : MediaLibraryService() {
             TrackLog.w("夜莺音乐", "$mediaId has failed $attempts times; leaving it alone", about = mediaId)
         }
         if (givingUp) {
-            // A recoverable stream error is not an app crash, so nothing is
-            // reported while recovery is still retrying. Only an exhausted
-            // recovery becomes a (non-exception) message that names the error
-            // code and source kind.
-            DiagnosticReporting.reportMessage(
-                message = "Playback recovery exhausted: ${error.errorCodeName} after $attempts attempt(s)",
-                component = "playback",
-                operation = error.errorCodeName,
-                tags = mapOf("source_kind" to failedSource),
+            // A stream that could not be opened after its retries is a normal
+            // playback failure, not an app crash or a diagnostic event. Log
+            // it with the source kind for local troubleshooting and let the
+            // queue skip past it; do not create a Sentry issue for every
+            // offline/CDN hiccup.
+            TrackLog.w(
+                "夜莺音乐",
+                "$mediaId recovery exhausted: ${error.errorCodeName} after $attempts attempt(s) " +
+                    "(source=$failedSource)",
+                about = mediaId,
             )
         }
         // The upgraded rendition goes with the cache entry it lived in, so the
