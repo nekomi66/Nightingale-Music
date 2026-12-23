@@ -90,4 +90,21 @@ class ExploreFeedRepositoryTest {
         assertEquals("队长", rank[0].artist)
         assertTrue(rank[0].hash == "DDEEFF445566")
     }
+
+    @Test
+    fun sessionPersistenceTracksHeardKeysAndActiveIndex() {
+        com.music.nightingale.data.domestic.ExploreFeedSession.resetForTest()
+        val items = listOf(
+            ExploreFeedItem(song("id1", "歌A", "歌手1"), ExploreFeedSource.NETEASE, "网易云"),
+            ExploreFeedItem(song("id2", "歌B", "歌手2"), ExploreFeedSource.KUGOU, "酷狗"),
+            ExploreFeedItem(song("id3", "歌C", "歌手3"), ExploreFeedSource.SODA, "汽水"),
+        )
+        com.music.nightingale.data.domestic.ExploreFeedSession.update {
+            it.copy(source = ExploreFeedSource.MIXED, items = items, activeIndex = 0, nextPage = 2)
+        }
+        com.music.nightingale.data.domestic.ExploreFeedSession.setActiveIndex(2)
+        val snap = com.music.nightingale.data.domestic.ExploreFeedSession.state.value
+        assertEquals(2, snap.activeIndex)
+        assertTrue(ExploreFeedRepository.dedupKey("歌C", "歌手3") in snap.seenKeys)
+    }
 }

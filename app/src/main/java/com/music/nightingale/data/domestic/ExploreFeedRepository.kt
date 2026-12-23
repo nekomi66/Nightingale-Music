@@ -239,4 +239,89 @@ object ExploreFeedRepository {
             )
         }
     }
+
+    /**
+     * Fetches a fresh batch that actively avoids [seenKeys], automatically advancing
+     * to the next page if the current page is mostly already heard.
+     * Returns `(items, nextPageAfterFetch)`.
+     */
+    suspend fun fetchFreshBatch(
+        source: ExploreFeedSource,
+        startPage: Int,
+        seenKeys: Set<String>,
+        pageSize: Int = 18,
+    ): Pair<List<ExploreFeedItem>, Int> {
+        var page = startPage.coerceAtLeast(1)
+        val collected = ArrayList<ExploreFeedItem>(pageSize)
+        val localSeen = HashSet<String>(seenKeys)
+        repeat(2) {
+            val batch = fetchBatch(
+                source = source,
+                page = page,
+                seenKeys = localSeen,
+                pageSize = pageSize,
+            )
+            page++
+            batch.forEach { item ->
+                localSeen += dedupKey(item.song.title, item.song.artist)
+                collected += item
+            }
+            if (collected.size >= 6) return collected.take(pageSize) to page
+        }
+        if (collected.isNotEmpty()) return collected.take(pageSize) to page
+        // If all pages were exhausted against seenKeys, fetch a fresh shuffled batch without old filter.
+        val fallback = fetchBatch(
+            source = source,
+            page = page,
+            seenKeys = emptySet(),
+            pageSize = pageSize,
+        ).shuffled()
+        return fallback to (page + 1)
+    }
+}
+
+/**
+ * Process-lifetime session state for the Explore tab so switching tabs and returning
+ * resumes at the exact track/index without re-fetching or restarting from song #1,
+ * and remembers already-heard tracks across refreshes.
+ */
+object ExploreFeedSession {
+    data class State(
+        val source: ExploreFeedSource? = null,
+        val items: List<ExploreFeedItem> = emptyList(),
+        val activeIndex: Int = 0,
+        val nextPage: Int = 1,
+        val seenKeys: Set<String> = emptySet(),
+    )
+
+    private val _state = kotlinx.coroutines.flow.MutableStateFlow(State())
+    val state: kotlinx.coroutines.flow.StateFlow<State> = _state
+
+    fun update(transform: (State) -> State) {
+        _state.value = transform(_state.value)
+    }
+
+    fun markHeard(song: Song) {
+        val key = ExploreFeedRepository.dedupKey(song.title, song.artist)
+        val cur = _state.value
+        if (key !in cur.seenKeys) {
+            _state.value = cur.copy(seenKeys = cur.seenKeys + key)
+        }
+    }
+
+    fun setActiveIndex(index: Int) {
+        val cur = _state.value
+        if (cur.items.isEmpty()) return
+        val clamped = index.coerceIn(0, cur.items.lastIndex)
+        val song = cur.items[clamped].song
+        val key = ExploreFeedRepository.dedupKey(song.title, song.artist)
+        _state.value = cur.copy(
+            activeIndex = clamped,
+            seenKeys = cur.seenKeys + key,
+        )
+    }
+
+    fun resetForTest() {
+        _state.value = State()
+    }
 }

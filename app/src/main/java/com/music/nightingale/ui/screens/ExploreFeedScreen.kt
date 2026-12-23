@@ -1,26 +1,41 @@
 package com.music.nightingale.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.LocalDrink
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -28,33 +43,35 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.music.nightingale.data.domestic.ExploreFeedItem
 import com.music.nightingale.data.domestic.ExploreFeedRepository
+import com.music.nightingale.data.domestic.ExploreFeedSession
 import com.music.nightingale.data.domestic.ExploreFeedSource
 import com.music.nightingale.data.model.Song
 import com.music.nightingale.data.settings.AppSettings
+import kotlinx.coroutines.launch
 
 /**
  * Explore recommendation music feed that embeds Nightingale's genuine native [NowPlayingScreen]
- * directly — preserving 100% of the original fluid mesh backdrop, dynamic motion artwork,
- * 32-band FFT spectrum, spring play/pause & skip animations, ThinSlider, and word-by-word
- * synced lyrics — while routing vertical swipes to switch tracks across NetEase Cloud Music,
- * Kugou Concept Edition, and Soda Music recommendation streams.
+ * directly, backed by process-lifetime [ExploreFeedSession] so returning to the Explore tab
+ * resumes right where the listener left off without restarting from song #1, and refreshing
+ * truly fetches unseen next-page tracks.
  */
 @Composable
 fun ExploreFeedScreen(
@@ -70,88 +87,135 @@ fun ExploreFeedScreen(
 ) {
     val sourceKey by AppSettings.exploreFeedSource.collectAsStateWithLifecycle()
     val feedSource = remember(sourceKey) { ExploreFeedSource.fromKey(sourceKey) }
+    val session by ExploreFeedSession.state.collectAsStateWithLifecycle()
     val haptics = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
 
-    var items by remember { mutableStateOf<List<ExploreFeedItem>>(emptyList()) }
-    var activeIndex by remember { mutableIntStateOf(0) }
-    var nextPage by remember { mutableIntStateOf(1) }
-    var loadingInitial by remember { mutableStateOf(true) }
+    var loadingInitial by remember { mutableStateOf(false) }
+    var refreshingBatch by remember { mutableStateOf(false) }
     var loadingMore by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-    var refreshNonce by remember { mutableIntStateOf(0) }
-    var sourceMenuOpen by remember { mutableStateOf(false) }
+    var sourceSheetOpen by remember { mutableStateOf(false) }
 
-    fun reloadFeed() {
-        refreshNonce++
-    }
+    fun loadFreshBatch(targetSource: ExploreFeedSource, isExplicitRefresh: Boolean) {
+        scope.launch {
+            if (isExplicitRefresh) {
+                refreshingBatch = true
+            } else {
+                loadingInitial = true
+            }
+            errorMessage = null
+            val cur = ExploreFeedSession.state.value
+            val startPage = if (cur.source == targetSource && isExplicitRefresh) {
+                cur.nextPage.coerceAtLeast(2)
+            } else {
+                1
+            }
+            val allSeen = HashSet<String>(cur.seenKeys).apply {
+                if (isExplicitRefresh) {
+                    cur.items.forEach { add(ExploreFeedRepository.dedupKey(it.song.title, it.song.artist)) }
+                }
+            }
+            val (batch, nextPageAfter) = runCatching {
+                ExploreFeedRepository.fetchFreshBatch(
+                    source = targetSource,
+                    startPage = startPage,
+                    seenKeys = allSeen,
+                    pageSize = 18,
+                )
+            }.getOrDefault(emptyList<com.music.nightingale.data.domestic.ExploreFeedItem>() to (startPage + 1))
 
-    // Fetch initial batch when source changes or user refreshes.
-    LaunchedEffect(feedSource, refreshNonce) {
-        loadingInitial = true
-        loadingMore = false
-        errorMessage = null
-        activeIndex = 0
-        nextPage = 1
-        val batch = runCatching {
-            ExploreFeedRepository.fetchBatch(
-                source = feedSource,
-                page = 1,
-                seenKeys = emptySet(),
-                pageSize = 18,
-            )
-        }.getOrDefault(emptyList())
-        items = batch
-        nextPage = 2
-        loadingInitial = false
-        if (batch.isNotEmpty()) {
-            onPlayFeedAt(batch.map { it.song }, 0)
-        } else {
-            errorMessage = "暂时未能获取到${feedSource.shortLabel}推荐流，请检查网络或切换其他推荐源"
+            if (batch.isNotEmpty()) {
+                val firstKey = ExploreFeedRepository.dedupKey(batch[0].song.title, batch[0].song.artist)
+                ExploreFeedSession.update { prev ->
+                    prev.copy(
+                        source = targetSource,
+                        items = batch,
+                        activeIndex = 0,
+                        nextPage = nextPageAfter,
+                        seenKeys = allSeen + firstKey,
+                    )
+                }
+                onPlayFeedAt(batch.map { it.song }, 0)
+            } else {
+                errorMessage = "暂时未能获取到${targetSource.shortLabel}推荐流，请检查网络或切换其他推荐源"
+            }
+            loadingInitial = false
+            refreshingBatch = false
         }
     }
 
-    // Keep activeIndex in sync when user skips via NowPlayingScreen's native ⏮ / ⏭ buttons.
-    LaunchedEffect(currentSong?.videoId, items.size) {
-        val id = currentSong?.videoId ?: return@LaunchedEffect
-        val idx = items.indexOfFirst { it.song.videoId == id }
-        if (idx >= 0 && idx != activeIndex) {
-            activeIndex = idx
+    // Load only when Explore has not loaded yet OR the user switched to a different source.
+    // Returning to the Explore tab with the same source preserves items & activeIndex!
+    LaunchedEffect(feedSource) {
+        val cur = ExploreFeedSession.state.value
+        if (cur.source == feedSource && cur.items.isNotEmpty()) {
+            // Sync to currently playing song if it belongs to this feed, without restarting playback.
+            val playingId = currentSong?.videoId
+            if (playingId != null) {
+                val idx = cur.items.indexOfFirst { it.song.videoId == playingId }
+                if (idx >= 0 && idx != cur.activeIndex) {
+                    ExploreFeedSession.setActiveIndex(idx)
+                }
+            }
+            return@LaunchedEffect
+        }
+        loadFreshBatch(feedSource, isExplicitRefresh = false)
+    }
+
+    // Keep session activeIndex in sync when user skips via NowPlayingScreen's native ⏮ / ⏭ buttons.
+    LaunchedEffect(currentSong?.videoId, session.items.size) {
+        val song = currentSong ?: return@LaunchedEffect
+        val idx = session.items.indexOfFirst { it.song.videoId == song.videoId }
+        if (idx >= 0) {
+            if (idx != session.activeIndex) {
+                ExploreFeedSession.setActiveIndex(idx)
+            } else {
+                ExploreFeedSession.markHeard(song)
+            }
         }
     }
 
     // Prefetch next page automatically when approaching the tail of the recommendation list.
-    LaunchedEffect(activeIndex, items.size) {
-        if (items.isNotEmpty() && !loadingMore && activeIndex >= items.size - 4) {
+    LaunchedEffect(session.activeIndex, session.items.size, feedSource) {
+        if (session.source == feedSource && session.items.isNotEmpty() && !loadingMore && session.activeIndex >= session.items.size - 4) {
             loadingMore = true
-            val seen = items.mapTo(HashSet()) {
-                ExploreFeedRepository.dedupKey(it.song.title, it.song.artist)
+            val cur = ExploreFeedSession.state.value
+            val seen = HashSet<String>(cur.seenKeys).apply {
+                cur.items.forEach { add(ExploreFeedRepository.dedupKey(it.song.title, it.song.artist)) }
             }
-            val more = runCatching {
-                ExploreFeedRepository.fetchBatch(
+            val (more, nextPageAfter) = runCatching {
+                ExploreFeedRepository.fetchFreshBatch(
                     source = feedSource,
-                    page = nextPage,
+                    startPage = cur.nextPage,
                     seenKeys = seen,
                     pageSize = 15,
                 )
-            }.getOrDefault(emptyList())
+            }.getOrDefault(emptyList<com.music.nightingale.data.domestic.ExploreFeedItem>() to (cur.nextPage + 1))
             if (more.isNotEmpty()) {
-                items = items + more
-                nextPage++
+                ExploreFeedSession.update { prev ->
+                    if (prev.source != feedSource) prev
+                    else prev.copy(
+                        items = prev.items + more,
+                        nextPage = nextPageAfter,
+                    )
+                }
             }
             loadingMore = false
         }
     }
 
     fun stepBy(delta: Int) {
-        if (items.isEmpty()) return
-        val clamped = (activeIndex + delta).coerceIn(0, items.lastIndex)
-        if (clamped == activeIndex) return
-        activeIndex = clamped
+        val cur = ExploreFeedSession.state.value
+        if (cur.items.isEmpty()) return
+        val clamped = (cur.activeIndex + delta).coerceIn(0, cur.items.lastIndex)
+        if (clamped == cur.activeIndex) return
+        ExploreFeedSession.setActiveIndex(clamped)
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        onPlayFeedAt(items.map { it.song }, clamped)
+        onPlayFeedAt(cur.items.map { it.song }, clamped)
     }
 
-    val activeItem = items.getOrNull(activeIndex)
+    val activeItem = session.items.getOrNull(session.activeIndex)
     val displayedSong = when {
         currentSong != null && activeItem != null && currentSong.videoId == activeItem.song.videoId -> currentSong
         activeItem != null -> activeItem.song
@@ -159,92 +223,47 @@ fun ExploreFeedScreen(
     }
 
     val topHeader: @Composable () -> Unit = {
-        Box(contentAlignment = Alignment.Center) {
-            Row(
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.28f))
-                    .border(0.6.dp, Color.White.copy(alpha = 0.18f), CircleShape)
-                    .clickable { sourceMenuOpen = true }
-                    .padding(horizontal = 13.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
+        Row(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.28f))
+                .border(0.6.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+                .clickable {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    sourceSheetOpen = true
+                }
+                .padding(horizontal = 13.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (refreshingBatch) {
+                CircularProgressIndicator(
+                    color = Color.White,
+                    strokeWidth = 1.8.dp,
+                    modifier = Modifier.size(13.dp),
+                )
+            } else {
                 Icon(
                     Icons.Rounded.AutoAwesome,
                     contentDescription = "切换推荐源",
                     tint = Color.White.copy(alpha = 0.90f),
                     modifier = Modifier.size(14.dp),
                 )
-                Text(
-                    text = activeItem?.reason ?: feedSource.label,
-                    color = Color.White.copy(alpha = 0.94f),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                )
-                Icon(
-                    Icons.Rounded.KeyboardArrowDown,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.76f),
-                    modifier = Modifier.size(15.dp),
-                )
             }
-
-            DropdownMenu(
-                expanded = sourceMenuOpen,
-                onDismissRequest = { sourceMenuOpen = false },
-            ) {
-                ExploreFeedSource.entries.forEach { option ->
-                    val selected = option == feedSource
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text(
-                                    text = option.label,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                )
-                                Text(
-                                    text = option.subtitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        },
-                        trailingIcon = if (selected) {
-                            {
-                                Icon(
-                                    Icons.Rounded.Check,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                )
-                            }
-                        } else null,
-                        onClick = {
-                            sourceMenuOpen = false
-                            if (option != feedSource) {
-                                AppSettings.setExploreFeedSource(option.key)
-                            }
-                        },
-                    )
-                }
-                DropdownMenuItem(
-                    text = { Text("换一批推荐") },
-                    leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
-                    onClick = {
-                        sourceMenuOpen = false
-                        reloadFeed()
-                    },
-                )
-                DropdownMenuItem(
-                    text = { Text("在设置中管理推荐源…") },
-                    leadingIcon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
-                    onClick = {
-                        sourceMenuOpen = false
-                        onOpenFeedSourceSettings()
-                    },
-                )
-            }
+            Text(
+                text = activeItem?.reason ?: feedSource.label,
+                color = Color.White.copy(alpha = 0.94f),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Icon(
+                Icons.Rounded.KeyboardArrowDown,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.76f),
+                modifier = Modifier.size(15.dp),
+            )
         }
     }
 
@@ -299,7 +318,9 @@ fun ExploreFeedScreen(
                         Surface(
                             color = Color.White.copy(alpha = 0.16f),
                             shape = CircleShape,
-                            modifier = Modifier.clickable { reloadFeed() },
+                            modifier = Modifier.clickable {
+                                loadFreshBatch(feedSource, isExplicitRefresh = true)
+                            },
                         ) {
                             Text(
                                 text = "重新加载",
@@ -312,7 +333,7 @@ fun ExploreFeedScreen(
                         Surface(
                             color = MaterialTheme.colorScheme.primary.copy(alpha = 0.9f),
                             shape = CircleShape,
-                            modifier = Modifier.clickable { onOpenFeedSourceSettings() },
+                            modifier = Modifier.clickable { sourceSheetOpen = true },
                         ) {
                             Text(
                                 text = "切换推荐源",
@@ -330,5 +351,277 @@ fun ExploreFeedScreen(
                 playerContent(displayedSong, topHeader, ::stepBy)
             }
         }
+
+        // Native frosted dark glass provider switcher sheet (matches PlayerDrawer / LyricsProviderSheet)
+        ExploreSourceSheet(
+            visible = sourceSheetOpen,
+            currentSource = feedSource,
+            refreshing = refreshingBatch,
+            onSelectSource = { selected ->
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                sourceSheetOpen = false
+                if (selected != feedSource) {
+                    AppSettings.setExploreFeedSource(selected.key)
+                }
+            },
+            onRefreshBatch = {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                sourceSheetOpen = false
+                loadFreshBatch(feedSource, isExplicitRefresh = true)
+            },
+            onOpenSettings = {
+                sourceSheetOpen = false
+                onOpenFeedSourceSettings()
+            },
+            onDismiss = { sourceSheetOpen = false },
+        )
     }
+}
+
+/**
+ * Frosted dark glass provider picker sheet matching Nightingale's native [PlayerDrawer]
+ * and [LyricsProviderSheet] design language (replacing stock Material DropdownMenu).
+ */
+@Composable
+private fun ExploreSourceSheet(
+    visible: Boolean,
+    currentSource: ExploreFeedSource,
+    refreshing: Boolean,
+    onSelectSource: (ExploreFeedSource) -> Unit,
+    onRefreshBatch: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.48f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                ),
+        )
+    }
+
+    AnimatedVisibility(
+        visible = visible,
+        enter = slideInVertically(
+            animationSpec = spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMediumLow),
+            initialOffsetY = { it },
+        ) + fadeIn(),
+        exit = slideOutVertically(
+            animationSpec = spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMedium),
+            targetOffsetY = { it },
+        ) + fadeOut(),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .navigationBarsPadding()
+                .padding(horizontal = 14.dp)
+                .padding(bottom = 86.dp),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(28.dp))
+                    .background(Color(0xEE181B24))
+                    .border(0.75.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(28.dp))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    )
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
+            ) {
+                // Grab handle
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .width(36.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.28f)),
+                )
+
+                Spacer(Modifier.height(14.dp))
+
+                Text(
+                    text = "选择探索推荐源",
+                    color = Color.White,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "切换后立即拉取新一批未听过的推荐歌曲",
+                    color = Color.White.copy(alpha = 0.56f),
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+
+                Spacer(Modifier.height(14.dp))
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ExploreFeedSource.entries.forEach { option ->
+                        val selected = option == currentSource
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color.White.copy(alpha = if (selected) 0.13f else 0.06f))
+                                .border(
+                                    width = if (selected) 0.8.dp else 0.dp,
+                                    color = if (selected) Color.White.copy(alpha = 0.22f) else Color.Transparent,
+                                    shape = RoundedCornerShape(16.dp),
+                                )
+                                .clickable { onSelectSource(option) }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(sourceBadgeColor(option).copy(alpha = if (selected) 0.26f else 0.14f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = sourceIcon(option),
+                                    contentDescription = null,
+                                    tint = sourceBadgeColor(option),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = option.label,
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = option.subtitle,
+                                    color = Color.White.copy(alpha = 0.60f),
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (selected) {
+                                Spacer(Modifier.width(8.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = 0.18f)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Check,
+                                        contentDescription = "当前推荐源",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                // Bottom frosted action pills: Refresh next batch | Settings
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color.White.copy(alpha = 0.12f))
+                            .clickable(enabled = !refreshing, onClick = onRefreshBatch)
+                            .padding(vertical = 12.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (refreshing) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        } else {
+                            Icon(
+                                Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (refreshing) "正在换一批…" else "换一批推荐",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color.White.copy(alpha = 0.08f))
+                            .clickable(onClick = onOpenSettings)
+                            .padding(vertical = 12.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            Icons.Rounded.Settings,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.86f),
+                            modifier = Modifier.size(17.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "推荐源设置",
+                            color = Color.White.copy(alpha = 0.90f),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun sourceIcon(source: ExploreFeedSource): ImageVector = when (source) {
+    ExploreFeedSource.MIXED -> Icons.Rounded.AutoAwesome
+    ExploreFeedSource.SODA -> Icons.Rounded.LocalDrink
+    ExploreFeedSource.NETEASE -> Icons.Rounded.Cloud
+    ExploreFeedSource.KUGOU -> Icons.Rounded.GraphicEq
+}
+
+private fun sourceBadgeColor(source: ExploreFeedSource): Color = when (source) {
+    ExploreFeedSource.MIXED -> Color(0xFFB794F4)
+    ExploreFeedSource.SODA -> Color(0xFF2EE59D)
+    ExploreFeedSource.NETEASE -> Color(0xFFFF6B6B)
+    ExploreFeedSource.KUGOU -> Color(0xFF4DA6FF)
 }
