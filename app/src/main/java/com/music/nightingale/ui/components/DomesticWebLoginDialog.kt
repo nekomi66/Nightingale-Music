@@ -899,8 +899,16 @@ fun DomesticWebLoginDialog(
                                         settings.javaScriptEnabled = true
                                         settings.javaScriptCanOpenWindowsAutomatically = true
                                         settings.domStorageEnabled = true
+                                        settings.setSupportZoom(true)
+                                        settings.builtInZoomControls = true
+                                        settings.displayZoomControls = false
                                         settings.useWideViewPort = true
                                         settings.loadWithOverviewMode = true
+                                        if (platform.useDesktopUa) {
+                                            setInitialScale(1)
+                                        }
+                                        isHorizontalScrollBarEnabled = true
+                                        isVerticalScrollBarEnabled = true
                                         settings.userAgentString = if (platform.useDesktopUa) DESKTOP_UA else MOBILE_UA
                                         webChromeClient = object : WebChromeClient() {
                                             override fun onProgressChanged(view: WebView?, newProgress: Int) {

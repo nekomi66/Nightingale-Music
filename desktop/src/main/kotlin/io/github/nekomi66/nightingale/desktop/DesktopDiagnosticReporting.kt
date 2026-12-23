@@ -13,7 +13,7 @@ object DesktopDiagnosticReporting {
         if (optOut.exists()) return
         Sentry.init { options ->
             options.dsn = DSN
-            options.release = "nightingale-desktop@${System.getProperty("nightingale.version", "1.22")}"
+            options.release = "nightingale-desktop@${System.getProperty("nightingale.version", "1.22.1")}"
             options.environment = System.getenv("NIGHTINGALE_ENV") ?: "production"
         }
     }
