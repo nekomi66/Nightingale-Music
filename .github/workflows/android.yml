@@ -22,14 +22,17 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Ensure Release v1.20-nightingale Exists
+      - name: Ensure Release v1.20.1-nightingale Exists
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="v1.20-nightingale"
-          NOTES="Nightingale Music v1.20（开发者：Nekomi · GPL-3.0）
+          TAG="v1.20.1-nightingale"
+          NOTES="Nightingale Music v1.20.1（开发者：Nekomi · GPL-3.0）
 
-          ### v1.20 修复
+          ### v1.20.1 修复
+          - 汽水音乐补齐桌面设备注册与官方 PC 登录参数/UA，修复二维码登录反复风控、点击二维码不刷新。
+          - Cookie 登录页支持滚动并限制输入框行数，长 Cookie 不再挤压“返回/验证并保存”按钮。
+          - 播放恢复耗尽改为本地日志，不再产生 Sentry 告警。
           - 汽水音乐改为扫码登录并支持个人歌单；酷狗概念版修复个人歌单和网页授权反复重载。
           - Bilibili 备用 CDN、Dolby 设备门控；网易云签到账号切换、Bilibili/Netease 播放预算与失败原因。
           - Sentry 过滤第三方 OkHttp 5xx 噪声，播放/签到不再产生误导性错误上报。
@@ -39,13 +42,13 @@ jobs:
           - **Android 手机 / 平板 / 折叠屏（正式签名 Release）**：\`Nightingale-Music-arm64-v8a.apk\` / \`universal\` / \`armeabi-v7a\` / \`x86_64\`（支持超宽屏侧栏、主界面自适应动态流光背景、国内动态封面与内置手表同步）
           - **Android TV 电视版（最低支持 Android 4.4 / API 19，正式签名 Release）**：\`Nightingale-Music-TV-android4.4+.apk\`（纯原生 60 FPS 极速引擎，支持遥控器焦点、扫码登录与全屏同步歌词）
           - **Android TV 版**：\`Nightingale-Music-TV-android4.4+.apk\`（完整中文、遥控器与横屏适配、夜莺图标）
-          - **Windows 桌面端**：\`Nightingale-Music-1.20-windows-x64-setup.exe\`（内置运行环境与解码器，双击直接安装）
-          - **Linux 桌面端**：\`Nightingale-Music-1.20-linux-amd64.deb\`（Debian/Ubuntu/Deepin）与 \`Nightingale-Music-1.20-linux-x86_64.AppImage\`（通用免安装运行）"
+          - **Windows 桌面端**：\`Nightingale-Music-1.20.1-windows-x64-setup.exe\`（内置运行环境与解码器，双击直接安装）
+          - **Linux 桌面端**：\`Nightingale-Music-1.20.1-linux-amd64.deb\`（Debian/Ubuntu/Deepin）与 \`Nightingale-Music-1.20.1-linux-x86_64.AppImage\`（通用免安装运行）"
           if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
             gh release edit "$TAG" -R "${{ github.repository }}" --notes "$NOTES"
           else
             gh release create "$TAG" -R "${{ github.repository }}" \
-              --title "Nightingale Music v1.20" \
+              --title "Nightingale Music v1.20.1" \
               --notes "$NOTES"
           fi
 
@@ -112,7 +115,7 @@ jobs:
           cp app/build/outputs/apk/prod/release/app-prod-x86_64-release.apk release-apks/Nightingale-Music-x86_64.apk
           cp tv/build/outputs/apk/release/NightingaleTV-release.apk release-apks/Nightingale-Music-TV-android4.4+.apk
           ls -lh release-apks/
-          gh release upload "v1.20-nightingale" release-apks/*.apk --clobber
+          gh release upload "v1.20.1-nightingale" release-apks/*.apk --clobber
 
   build-windows:
     name: Build & Release Windows Installer (.exe)
@@ -152,9 +155,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path release-windows | Out-Null
           $exe = Get-ChildItem -Path desktop/build/compose/binaries/main/exe -Filter *.exe | Select-Object -First 1
           if (-not $exe) { throw "No Windows .exe installer generated!" }
-          Copy-Item $exe.FullName "release-windows/Nightingale-Music-1.20-windows-x64-setup.exe"
+          Copy-Item $exe.FullName "release-windows/Nightingale-Music-1.20.1-windows-x64-setup.exe"
           Get-ChildItem release-windows
-          gh release upload "v1.20-nightingale" "release-windows/Nightingale-Music-1.20-windows-x64-setup.exe" --clobber
+          gh release upload "v1.20.1-nightingale" "release-windows/Nightingale-Music-1.20.1-windows-x64-setup.exe" --clobber
 
   build-linux:
     name: Build & Release Linux Installers (.deb & .AppImage)
@@ -192,7 +195,7 @@ jobs:
           mkdir -p release-linux
           DEB_FILE=$(find desktop/build/compose/binaries/main/deb -maxdepth 1 -name '*.deb' | head -n 1)
           if [ -z "$DEB_FILE" ]; then echo "No .deb generated!"; exit 1; fi
-          cp "$DEB_FILE" release-linux/Nightingale-Music-1.20-linux-amd64.deb
+          cp "$DEB_FILE" release-linux/Nightingale-Music-1.20.1-linux-amd64.deb
 
           APP_SRC="desktop/build/compose/binaries/main/app/nightingale-music"
           APPDIR="build-appdir"
@@ -221,11 +224,11 @@ jobs:
             "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
           chmod +x appimagetool.AppImage
           ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run "$APPDIR" \
-            release-linux/Nightingale-Music-1.20-linux-x86_64.AppImage
-          chmod +x release-linux/Nightingale-Music-1.20-linux-x86_64.AppImage
+            release-linux/Nightingale-Music-1.20.1-linux-x86_64.AppImage
+          chmod +x release-linux/Nightingale-Music-1.20.1-linux-x86_64.AppImage
           ls -lh release-linux/
 
-          gh release upload "v1.20-nightingale" \
-            release-linux/Nightingale-Music-1.20-linux-amd64.deb \
-            release-linux/Nightingale-Music-1.20-linux-x86_64.AppImage \
+          gh release upload "v1.20.1-nightingale" \
+            release-linux/Nightingale-Music-1.20.1-linux-amd64.deb \
+            release-linux/Nightingale-Music-1.20.1-linux-x86_64.AppImage \
             --clobber
