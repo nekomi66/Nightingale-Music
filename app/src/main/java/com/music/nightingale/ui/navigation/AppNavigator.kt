@@ -57,6 +57,9 @@ sealed interface AppRoute {
 
     /** Settings → Your data → Self-hosted WebDAV / GitHub cloud sync. */
     data object CloudSync : AppRoute
+
+    /** Home top-left Explore button → full-screen vertical swipeable recommendation music feed. */
+    data object ExploreFeed : AppRoute
 }
 
 /**

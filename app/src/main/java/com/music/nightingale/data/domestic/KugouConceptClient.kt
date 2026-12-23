@@ -472,6 +472,53 @@ object KugouConceptClient {
         v2Body.body?.let(::parseKugouSearchLists).orEmpty()
     }
 
+    /**
+     * Fetches Kugou Concept Edition recommendation feed.
+     * - When logged in on page 1, tries Concept Edition everyday personalized recommendation
+     *   (`/everydayrec.service/everyday_song_recommend`) first.
+     * - Rotates across Kugou rank/radar feeds (`mobilecdnbj.kugou.com/api/v3/rank/song`) for
+     *   pagination and guest mode so vertical Explore swiping never runs dry.
+     */
+    suspend fun getRecommendationFeed(limit: Int = 20, page: Int = 1): List<KugouTrack> = withContext(Dispatchers.IO) {
+        ensureFreshLoginToken()
+        val results = LinkedHashMap<String, KugouTrack>()
+        val creds = KugouConceptStore.state.value
+        if (page == 1 && creds.isLoggedIn) {
+            val everyday = executeGatewayResult(
+                path = "/everydayrec.service/everyday_song_recommend",
+                method = "POST",
+                extraParams = mapOf("platform" to "android"),
+                jsonBody = """{"platform":"android","userid":${creds.userid.toLongOrNull() ?: 0L}}""",
+            )
+            everyday.body?.let(::parseKugouRecommendList).orEmpty().forEach { track ->
+                results.putIfAbsent(track.hash.lowercase(), track)
+            }
+            if (results.size >= limit) return@withContext results.values.take(limit)
+        }
+
+        // Rotate across Kugou curated rank feeds so each page yields fresh tracks.
+        val rankIds = intArrayOf(6666, 8888, 31308, 37361)
+        val safePage = page.coerceAtLeast(1)
+        val rankId = rankIds[(safePage - 1) % rankIds.size]
+        val rankPage = ((safePage - 1) / rankIds.size) + 1
+        val url = "https://mobilecdnbj.kugou.com/api/v3/rank/song" +
+            "?version=9108&ranktype=1&plat=0&pagesize=${limit.coerceIn(10, 30)}&area_code=1&page=$rankPage&rankid=$rankId&with_res_tag=0"
+        val body = runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "Android15-1070-11083-46-0-Discovery-wifi")
+                .get()
+                .build()
+            Http.apiClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) resp.body.string() else null
+            }
+        }.getOrNull()
+        body?.let(::parseKugouRecommendList).orEmpty().forEach { track ->
+            results.putIfAbsent(track.hash.lowercase(), track)
+        }
+        results.values.take(limit)
+    }
+
     /** Resolves Kugou Concept Edition full-length audio stream URL (`/v6/priv_url` + `/v5/url` fallback). */
     suspend fun resolveStreamUrl(
         hash: String,

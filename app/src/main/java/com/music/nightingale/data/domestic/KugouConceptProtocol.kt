@@ -776,6 +776,18 @@ internal fun parseKugouSearchLists(body: String): List<KugouTrack> {
     }
 }
 
+internal fun parseKugouRecommendList(body: String): List<KugouTrack> {
+    val root = parseKugouJsonObject(body) ?: return emptyList()
+    val data = root.objectAt("data") ?: return emptyList()
+    val lists = data.arrayAt("song_list")
+        ?: data.arrayAt("info")
+        ?: data.arrayAt("lists")
+        ?: return emptyList()
+    return lists.mapNotNull { element ->
+        (element as? JsonObject)?.let(::parseKugouSearchItem)
+    }
+}
+
 private fun parseKugouSearchItem(obj: JsonObject): KugouTrack? {
     val audioInfo = obj.objectAt("audio_info")
     val sqObj = obj.objectAt("SQ")
@@ -801,7 +813,7 @@ private fun parseKugouSearchItem(obj: JsonObject): KugouTrack? {
     val fullParts = fullName.split(" - ", limit = 2)
     val rawArtist = kugouCleanText(obj.stringAt("SingerName", "singername", "author_name", "SingerName2"))
     val artist = rawArtist
-        .ifBlank { if (fullParts.size == 2 && baseTitle.isNotBlank()) fullParts[0].trim() else "" }
+        .ifBlank { if (fullParts.size == 2) fullParts[0].trim() else "" }
         .replace("、", " / ")
         .trim()
         .ifBlank { "未知歌手" }

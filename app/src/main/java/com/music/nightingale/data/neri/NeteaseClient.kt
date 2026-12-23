@@ -348,6 +348,23 @@ object NeteaseClient {
         }
 
     /**
+     * Netease Personal FM (`/weapi/v1/radio/get`) — returns fresh personalized radio tracks per call.
+     */
+    suspend fun getPersonalFm(limit: Int = 10): List<NeteaseTrack> = withContext(Dispatchers.IO) {
+        val body = runCatching {
+            postWeApi("https://music.163.com/weapi/v1/radio/get", emptyMap())
+        }.getOrNull() ?: return@withContext emptyList()
+        val arr = runCatching { JSONObject(body) }.getOrNull()
+            ?.optJSONArray("data")
+            ?: return@withContext emptyList()
+        buildList {
+            for (i in 0 until minOf(arr.length(), limit)) {
+                parseTrackObject(arr.optJSONObject(i) ?: continue)?.let(::add)
+            }
+        }
+    }
+
+    /**
      * Netease Cloud Music Heartbeat Mode (心动模式 / `/api/playmode/intelligence/list`).
      * Uses EAPI intelligence mode when logged in, and seamlessly blends `getSimiSongs` +
      * `getPersonalizedNewSongs` + artist search when in guest mode so Heartbeat Mode always works!

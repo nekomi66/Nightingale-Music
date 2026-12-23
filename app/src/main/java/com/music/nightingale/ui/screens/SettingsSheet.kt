@@ -1070,6 +1070,17 @@ fun SettingsScreen(
         }
 
         if (shows(SettingsCategory.CONTENT_PREFERENCES)) SearchableSettingsGroup(search, header = stringResource(R.string.content_preferences)) {
+            val exploreFeedSourceKey by AppSettings.exploreFeedSource.collectAsStateWithLifecycle()
+            val exploreFeedTitle = stringResource(R.string.explore_feed_source)
+            row(exploreFeedTitle, "explore", "feed", "recommend", "探索", "推荐流", "汽水", "网易云", "酷狗") {
+                SettingsRow(
+                    icon = SfIcons.AutoAwesome,
+                    title = exploreFeedTitle,
+                    subtitle = stringResource(R.string.explore_feed_source_subtitle),
+                    value = com.music.nightingale.data.domestic.ExploreFeedSource.fromKey(exploreFeedSourceKey).shortLabel,
+                    onClick = { onOpenChoice(SettingsChoiceKind.EXPLORE_FEED_SOURCE) },
+                )
+            }
             val preferMusicOnlyTitle = stringResource(R.string.prefer_music_only)
             row(preferMusicOnlyTitle, "video", "audio", "music video", "convert", "song") {
                 SettingsRow(
@@ -3351,6 +3362,7 @@ enum class SettingsChoiceKind(@param:StringRes val title: Int) {
     AUTOMIX_PERFORMANCE(R.string.automix_performance),
     BIT_PERFECT(R.string.bit_perfect_output),
     FONT(R.string.font),
+    EXPLORE_FEED_SOURCE(R.string.explore_feed_source),
 }
 
 /** The main page's list of categories: a glyph and a name each, and a chevron into it. */
@@ -3485,6 +3497,21 @@ fun SettingsChoicePage(
                     footer = stringResource(R.string.font_footer),
                 ) { font ->
                     AppSettings.setAppFont(font)
+                    onChosen()
+                }
+            }
+
+            SettingsChoiceKind.EXPLORE_FEED_SOURCE -> {
+                val selectedKey by AppSettings.exploreFeedSource.collectAsStateWithLifecycle()
+                val selected = com.music.nightingale.data.domestic.ExploreFeedSource.fromKey(selectedKey)
+                ChoiceGroup(
+                    options = com.music.nightingale.data.domestic.ExploreFeedSource.entries,
+                    selected = selected,
+                    label = { it.label },
+                    detail = { it.subtitle },
+                    footer = stringResource(R.string.explore_feed_source_footer),
+                ) { source ->
+                    AppSettings.setExploreFeedSource(source.key)
                     onChosen()
                 }
             }

@@ -3285,6 +3285,38 @@ private fun NightingaleApp(
                             com.music.nightingale.ui.screens.CloudSyncScreen(
                                 contentPadding = listPadding,
                             )
+                        } else if (pageRoute == AppRoute.ExploreFeed) {
+                            com.music.nightingale.ui.screens.ExploreFeedScreen(
+                                currentSong = player.song,
+                                isPlaying = player.isPlaying,
+                                isLoadingPlayback = playPauseBusy,
+                                positionMs = player.position.positionMs,
+                                durationMs = player.durationMs,
+                                isFavoritedOf = { song -> likeStatusOf(song) == LikeStatus.LIKE },
+                                onBack = { navigator.pop() },
+                                onPlaySong = { song, feedSongs ->
+                                    val idx = feedSongs.indexOfFirst { it.videoId == song.videoId }.coerceAtLeast(0)
+                                    playFrom(
+                                        allSongs = feedSongs,
+                                        allIndex = idx,
+                                        source = QueueSource("探索推荐流", PlaybackSourceType.EXPLORE),
+                                    )
+                                },
+                                onPlayPause = { togglePlayPause() },
+                                onToggleFavorite = { song -> toggleLikeOf(song) },
+                                onOpenSongMenu = { song -> songActions = song },
+                                onOpenFullPlayer = {
+                                    if (reducePlayerMotion) showNowPlaying = true
+                                    else playerSheetMotion.open()
+                                },
+                                onOpenFeedSourceSettings = {
+                                    navigator.push(
+                                        AppRoute.SettingsChoice(
+                                            com.music.nightingale.ui.screens.SettingsChoiceKind.EXPLORE_FEED_SOURCE,
+                                        ),
+                                    )
+                                },
+                            )
                         } else if (pageRoute is AppRoute.SettingsChoice) {
                             SettingsChoicePage(
                                 choice = pageRoute.choice,
@@ -4008,6 +4040,7 @@ private fun NightingaleApp(
                     )
                 }
 
+                if (route != AppRoute.ExploreFeed) {
                 FrostedTopBar(
                     title = when (route) {
                         AppRoute.Spotify -> stringResource(R.string.spotify)
@@ -4024,6 +4057,7 @@ private fun NightingaleApp(
                         AppRoute.AutoMastering -> "自动母带与声学分析"
                         AppRoute.StudioDsp -> "实时频谱与 Studio DSP"
                         AppRoute.CloudSync -> "自建云同步"
+                        AppRoute.ExploreFeed -> "探索"
                         AppRoute.Settings -> stringResource(R.string.settings)
                         is AppRoute.SettingsSection -> stringResource(route.category.title)
                         is AppRoute.SettingsChoice -> stringResource(route.choice.title)
@@ -4066,6 +4100,16 @@ private fun NightingaleApp(
                         route != null || detail != null || selectedMoodGenre != null -> goBack
                         else -> null
                     },
+                    leading = if (
+                        selectedTab == TAB_HOME && route == null && detail == null && selectedMoodGenre == null
+                    ) {
+                        {
+                            com.music.nightingale.ui.components.HomeExplorePillButton(
+                                onClick = { navigator.push(AppRoute.ExploreFeed) },
+                                hazeState = hazeState,
+                            )
+                        }
+                    } else null,
                     modifier = Modifier.align(Alignment.TopCenter),
                     // Only on the Search tab itself, not on anything pushed over it.
                     accessory = if (
@@ -4409,6 +4453,7 @@ private fun NightingaleApp(
                     onHeightChanged = { floatingBarsHeight.intValue = it },
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
+                }
             }
 
         }

@@ -940,6 +940,9 @@
     <string name="hide_home_videos_subtitle">仅含视频的分区也会随之隐藏，搜索、歌手页和歌单中仍会显示</string>
     <string name="hide_top_picks">隐藏“为你精选”</string>
     <string name="hide_home_moods">隐藏“发现好心情”</string>
+    <string name="explore_feed_source">探索音乐流推荐源</string>
+    <string name="explore_feed_source_subtitle">选择首页探索竖滑推荐音乐流的数据源</string>
+    <string name="explore_feed_source_footer">可在智能混合推荐、汽水音乐、网易云音乐与酷狗概念版推荐流之间自由切换；未登录时也会自动拉取公开推荐歌单与热歌流。</string>
     <string name="square_video_thumbnails">方形视频封面</string>
     <string name="square_video_thumbnails_subtitle">在包括播放页在内的各处以正方形显示 MV 封面</string>
     <string name="prefer_music_only">优先播放纯音频版本</string>
