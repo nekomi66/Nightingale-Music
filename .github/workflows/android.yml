@@ -29,6 +29,12 @@ jobs:
           TAG="v1.20-nightingale"
           NOTES="Nightingale Music v1.20（开发者：Nekomi · GPL-3.0）
 
+          ### v1.20 修复
+          - 汽水音乐改为扫码登录并支持个人歌单；酷狗概念版修复个人歌单和网页授权反复重载。
+          - Bilibili 备用 CDN、Dolby 设备门控；网易云签到账号切换、Bilibili/Netease 播放预算与失败原因。
+          - Sentry 过滤第三方 OkHttp 5xx 噪声，播放/签到不再产生误导性错误上报。
+          - 内置更新器按 ABI 正确选包、排除 TV 包，每次冷启动检查，更新网络自动选择最快 DoH 线路。
+
           ### 多端安装包
           - **Android 手机 / 平板 / 折叠屏（正式签名 Release）**：\`Nightingale-Music-arm64-v8a.apk\` / \`universal\` / \`armeabi-v7a\` / \`x86_64\`（支持超宽屏侧栏、主界面自适应动态流光背景、国内动态封面与内置手表同步）
           - **Android TV 电视版（最低支持 Android 4.4 / API 19，正式签名 Release）**：\`Nightingale-Music-TV-android4.4+.apk\`（纯原生 60 FPS 极速引擎，支持遥控器焦点、扫码登录与全屏同步歌词）
