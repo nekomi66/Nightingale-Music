@@ -978,6 +978,12 @@ fun NowPlayingScreen(
      * rather than a still of it.
      */
     onLiveCanvasChanged: (Boolean) -> Unit = {},
+    /** Extra bottom clearance for foreground controls (e.g. above a floating bottom tab bar) while keeping the backdrop full-bleed. */
+    extraBottomPadding: Dp = 0.dp,
+    /** Optional custom top-strip header (replaces the sheet handle & origin caption when embedded in Explore feed). */
+    topHeaderSlot: (@Composable () -> Unit)? = null,
+    /** Optional vertical swipe handler (+1 next / -1 previous) when embedded in a vertical recommendation feed. */
+    onVerticalFeedSwipe: ((Int) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -3134,6 +3140,7 @@ fun NowPlayingScreen(
                         .fillMaxSize()
                         .windowInsetsPadding(stableStatusBarInsets())
                         .navigationBarsPadding()
+                        .padding(bottom = extraBottomPadding)
                         // Observe unclaimed taps across the whole Canvas. Buttons and
                         // the compact metadata row consume their own taps first; empty
                         // video above or below them toggles the lower deck either way.
@@ -3171,46 +3178,50 @@ fun NowPlayingScreen(
                             },
                         contentAlignment = Alignment.Center,
                     ) {
-                        // While the origin caption is present the handle belongs at
-                        // the top of the strip. As lyrics or the queue replace the
-                        // album-cover player, it glides into the now-empty strip's
-                        // vertical centre alongside the caption's fade.
-                        Box(
-                            Modifier
-                                .align(Alignment.TopCenter)
-                                .offset {
-                                    IntOffset(
-                                        x = 0,
-                                        y = lerp(
-                                            6.dp,
-                                            (topStrip - 5.dp).coerceAtLeast(0.dp) / 2,
-                                            p(),
-                                        ).roundToPx(),
+                        if (topHeaderSlot != null) {
+                            topHeaderSlot()
+                        } else {
+                            // While the origin caption is present the handle belongs at
+                            // the top of the strip. As lyrics or the queue replace the
+                            // album-cover player, it glides into the now-empty strip's
+                            // vertical centre alongside the caption's fade.
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopCenter)
+                                    .offset {
+                                        IntOffset(
+                                            x = 0,
+                                            y = lerp(
+                                                6.dp,
+                                                (topStrip - 5.dp).coerceAtLeast(0.dp) / 2,
+                                                p(),
+                                            ).roundToPx(),
+                                        )
+                                    }
+                                    .width(38.dp)
+                                    .height(5.dp)
+                                    .graphicsLayer { alpha = spotifyChromeAlpha }
+                                    .shadow(2.dp, RoundedCornerShape(3.dp), clip = false)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .additiveChrome(LocalPlayerChrome.current)
+                                    .background(chromeWhite(0.70f)),
+                            )
+                            // [p] is the shared album-to-panel transition. Keeping this in
+                            // composition until its final frame gives the caption a real
+                            // fade on both entry and exit, but removes its click target
+                            // entirely once lyrics or the queue owns the player.
+                            if (!hideSongStatus) {
+                                WhileShown({ !collapseAlmostDone }) {
+                                    PlaybackOriginCaption(
+                                        text = playbackOriginText(song, playedBy),
+                                        onClick = openPlaybackOrigin,
+                                        textAlign = TextAlign.Center,
+                                        contentPadding = PaddingValues(start = PLAYER_GUTTER, end = PLAYER_GUTTER, bottom = 1.dp),
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .graphicsLayer { alpha = (1f - p()) * spotifyChromeAlpha },
                                     )
                                 }
-                                .width(38.dp)
-                                .height(5.dp)
-                                .graphicsLayer { alpha = spotifyChromeAlpha }
-                                .shadow(2.dp, RoundedCornerShape(3.dp), clip = false)
-                                .clip(RoundedCornerShape(3.dp))
-                                .additiveChrome(LocalPlayerChrome.current)
-                                .background(chromeWhite(0.70f)),
-                        )
-                        // [p] is the shared album-to-panel transition. Keeping this in
-                        // composition until its final frame gives the caption a real
-                        // fade on both entry and exit, but removes its click target
-                        // entirely once lyrics or the queue owns the player.
-                        if (!hideSongStatus) {
-                            WhileShown({ !collapseAlmostDone }) {
-                                PlaybackOriginCaption(
-                                    text = playbackOriginText(song, playedBy),
-                                    onClick = openPlaybackOrigin,
-                                    textAlign = TextAlign.Center,
-                                    contentPadding = PaddingValues(start = PLAYER_GUTTER, end = PLAYER_GUTTER, bottom = 1.dp),
-                                    modifier = Modifier
-                                        .align(Alignment.BottomCenter)
-                                        .graphicsLayer { alpha = (1f - p()) * spotifyChromeAlpha },
-                                )
                             }
                         }
                     }
@@ -3247,7 +3258,7 @@ fun NowPlayingScreen(
                             // half second lying across a list the finger was already
                             // scrolling.
                             .onGloballyPositioned { dismissBandSpace = it }
-                            .pointerInput(showAudioPipeline, showCast, panelScrolling) {
+                            .pointerInput(showAudioPipeline, showCast, panelScrolling, onVerticalFeedSwipe) {
                                 if (showAudioPipeline || showCast || panelScrolling) return@pointerInput
                                 awaitEachGesture {
                                     // Unconsumed on purpose, as the blanket version was:
@@ -3263,6 +3274,27 @@ fun NowPlayingScreen(
                                     // never mind where the sleeve is in between.
                                     val panelUp = queueOpen || lyricsOpen ||
                                         queueSlide.floatValue > 0.01f
+                                    if (onVerticalFeedSwipe != null && !panelUp) {
+                                        if (down.isConsumed) return@awaitEachGesture
+                                        var totalY = 0f
+                                        val drag = awaitVerticalTouchSlopOrCancellation(down.id) { change, over ->
+                                            totalY += over
+                                            change.consume()
+                                        }
+                                        if (drag != null) {
+                                            verticalDrag(drag.id) { change ->
+                                                totalY += change.positionChange().y
+                                                change.consume()
+                                            }
+                                            val thresholdPx = 64.dp.toPx()
+                                            if (totalY <= -thresholdPx) {
+                                                onVerticalFeedSwipe(1)
+                                            } else if (totalY >= thresholdPx) {
+                                                onVerticalFeedSwipe(-1)
+                                            }
+                                        }
+                                        return@awaitEachGesture
+                                    }
                                     val bandTop: Float
                                     val bandBottom: Float
                                     if (panelUp) {

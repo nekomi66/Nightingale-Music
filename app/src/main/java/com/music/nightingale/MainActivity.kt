@@ -67,6 +67,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -1406,9 +1407,9 @@ private fun NightingaleApp(
     val openedFileLabel = stringResource(R.string.opened_file)
     val tabs = remember(exploreLabel, homeLabel, categoriesLabel, radioLabel, libraryLabel, searchLabel) {
         listOf(
-            BottomTab(exploreLabel, NightingaleIcons.TabExplore),
+            BottomTab(exploreLabel, androidx.compose.material.icons.Icons.Rounded.Explore),
             BottomTab(homeLabel, NightingaleIcons.Home),
-            BottomTab(categoriesLabel, NightingaleIcons.GridView),
+            BottomTab(categoriesLabel, NightingaleIcons.TabExplore),
             BottomTab(radioLabel, NightingaleIcons.TabRadio),
             BottomTab(libraryLabel, NightingaleIcons.TabLibrary),
             BottomTab(searchLabel, NightingaleIcons.TabSearch),
@@ -2626,7 +2627,12 @@ private fun NightingaleApp(
 
     // The player's whole parameter list, kept apart from the sheet that
     // mounts it so the sheet's own setup reads on its own.
-    val nowPlaying: @Composable (Song) -> Unit = { song ->
+    val renderNowPlaying: @Composable (
+        song: Song,
+        extraBottomPadding: Dp,
+        topHeaderSlot: (@Composable () -> Unit)?,
+        onVerticalFeedSwipe: ((Int) -> Unit)?,
+    ) -> Unit = { song, extraBottomPadding, topHeaderSlot, onVerticalFeedSwipe ->
         val effectiveSong = optimisticVersionSong?.takeIf {
             it.videoId == convertedAudioId || it.videoId == convertedVideoId || it.videoId == keepVideoId ||
             it.videoId == YtMusicRepository.cachedAudioVersion(song.videoId)?.videoId ||
@@ -2941,7 +2947,13 @@ private fun NightingaleApp(
                     scope.launch { c.clearUserQueueWithUndo() }
                 }
             },
+            extraBottomPadding = extraBottomPadding,
+            topHeaderSlot = topHeaderSlot,
+            onVerticalFeedSwipe = onVerticalFeedSwipe,
         )
+    }
+    val nowPlaying: @Composable (Song) -> Unit = { song ->
+        renderNowPlaying(song, 0.dp, null, null)
     }
 
     // One step back, from anywhere: the page on top of the stack, then a mood
@@ -3304,7 +3316,9 @@ private fun NightingaleApp(
                                         ),
                                     )
                                 },
-                                playerContent = nowPlaying,
+                                playerContent = { song, topHeader, onSwipe ->
+                                    renderNowPlaying(song, 0.dp, topHeader, onSwipe)
+                                },
                             )
                         } else if (pageRoute is AppRoute.SettingsChoice) {
                             SettingsChoicePage(
@@ -3610,7 +3624,14 @@ private fun NightingaleApp(
                                         ),
                                     )
                                 },
-                                playerContent = nowPlaying,
+                                playerContent = { song, topHeader, onSwipe ->
+                                    renderNowPlaying(
+                                        song,
+                                        if (useSideNavRail) 0.dp else 84.dp,
+                                        topHeader,
+                                        onSwipe,
+                                    )
+                                },
                             )
                             TAB_HOME -> HomeScreen(
                                 state = visibleHomeState,
