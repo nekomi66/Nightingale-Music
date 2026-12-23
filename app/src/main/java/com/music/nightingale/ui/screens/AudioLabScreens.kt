@@ -69,6 +69,8 @@ import com.music.nightingale.playback.booming.Booming15BandEq
 import com.music.nightingale.playback.fusion.AuralisMasteringEngine
 import com.music.nightingale.playback.fusion.MonsterAudioBus
 import com.music.nightingale.playback.fusion.MonsterDspConfig
+import com.music.nightingale.playback.fusion.ProSoundBus
+import com.music.nightingale.playback.fusion.ProSoundMode
 import com.music.nightingale.ui.components.IosSwitch
 import com.music.nightingale.ui.components.PillTextField
 import com.music.nightingale.ui.icons.SfIcons
@@ -266,12 +268,13 @@ fun StudioDspScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(contentPadding),
         ) {
-            SettingsPageTitle("实时频谱与 Studio DSP")
+            SettingsPageTitle("专业音效台与实时频谱")
+
+            ProSoundConsoleSection(topSpacing = 0.dp)
 
             SettingsGroup(
                 header = "实时 32 段对数 FFT 频谱分析",
                 footer = "直接解析 32 位浮点 PCM 音频流（32 Hz – 16 kHz），无需麦克风权限；无界面观察时自动零功耗休眠。",
-                topSpacing = 0.dp,
             ) {
                 LiveSpectrumCard(
                     modifier = Modifier
@@ -282,7 +285,7 @@ fun StudioDspScreen(
                 SettingsRow(
                     icon = SfIcons.GraphicEq,
                     title = "播放页封面实时频谱",
-                    subtitle = "在播放界面专辑封面底缘叠加半透明极简频谱律动",
+                    subtitle = "在播放页专辑封面下方叠加柔和羽化频谱（不在歌词页显示）",
                     trailing = {
                         IosSwitch(
                             checked = showCoverSpectrum,
@@ -960,6 +963,233 @@ fun CloudSyncScreen(
             }
 
             Spacer(Modifier.height(32.dp))
+        }
+    }
+}
+
+/**
+ * Dedicated Professional Smart Sound Effects Console (专业智能音效台):
+ * - Live real-time acoustic scene & spectral/stereo/dynamics analyzer
+ * - Intelligent adaptive DSP auto-control (phase protection, anti-boom bass, air shimmer)
+ * - Flagship sound modes: 至尊全景声 / 至臻母带增强 / 5.1 虚拟环绕 / Hi-Fi 胆机 / 演唱会全景
+ * - 6 precision real-time Float32 DSP faders
+ */
+@Composable
+fun ProSoundConsoleSection(
+    topSpacing: androidx.compose.ui.unit.Dp = 18.dp,
+) {
+    val cfg by ProSoundBus.config.collectAsStateWithLifecycle()
+    val tel by ProSoundBus.telemetry.collectAsStateWithLifecycle()
+
+    SettingsGroup(
+        header = "智能声学分析与自适应控制",
+        footer = "基于 JamesDSP (GPL-3.0)、Airwindows (MIT) 与 BS2B (MIT) 声学模型，在 32 位浮点管线实时监测频谱平衡、立体声相位与动态波峰比，自动防止轰头、齿音刺耳或相位抵消。",
+        topSpacing = topSpacing,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = ROW_INSET, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = tel.detectedScene,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = tel.smartActionSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(percent = 50))
+                        .background(
+                            if (cfg.isActive) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                            else MaterialTheme.colorScheme.surfaceVariant,
+                        )
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        text = cfg.mode.badge,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (cfg.isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+
+            SonicMetricBar("低频能量 (Sub / LFE)", tel.bassRatio)
+            SonicMetricBar("人声中频 (Vocal / Mid)", tel.midRatio)
+            SonicMetricBar("空气高频 (Air / Detail)", tel.airRatio)
+            SonicMetricBar("声场宽度 (Stereo Field)", tel.stereoWidthIndex)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                SonicStatCell(
+                    label = "实时响度",
+                    value = String.format(Locale.US, "%.1f LUFS", tel.loudnessLufs),
+                    modifier = Modifier.weight(1f),
+                )
+                SonicStatCell(
+                    label = "动态波峰比",
+                    value = String.format(Locale.US, "%.1f dB", tel.crestDb),
+                    modifier = Modifier.weight(1f),
+                )
+                SonicStatCell(
+                    label = "立体声相关度",
+                    value = String.format(Locale.US, "%+.2f", tel.stereoCorrelation),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        RowDivider()
+        SettingsRow(
+            icon = SfIcons.AutoAwesome,
+            title = "智能自适应调音",
+            subtitle = if (cfg.smartAutoControl) {
+                "开启 · 实时动态微调声场 (${(tel.adaptiveSpatialScale * 100).roundToInt()}%) / 低频 (${(tel.adaptiveBassScale * 100).roundToInt()}%) / 空气感 (${(tel.adaptiveAirScale * 100).roundToInt()}%)"
+            } else {
+                "关闭 · 严格按当前滑块参数输出"
+            },
+            trailing = {
+                IosSwitch(
+                    checked = cfg.smartAutoControl,
+                    onCheckedChange = { ProSoundBus.update { c -> c.copy(smartAutoControl = it) } },
+                )
+            },
+            onClick = { ProSoundBus.update { c -> c.copy(smartAutoControl = !c.smartAutoControl) } },
+        )
+    }
+
+    SettingsGroup(
+        header = "旗舰音效模式",
+        footer = "一键切换至尊全景声、至臻母带增强、5.1 虚拟环绕、胆机电子管或演唱会现场；切换时平滑过渡无爆音。",
+    ) {
+        ProSoundMode.entries.forEachIndexed { index, mode ->
+            val selected = cfg.mode == mode
+            if (index > 0) RowDivider()
+            SettingsRow(
+                icon = when (mode) {
+                    ProSoundMode.OFF -> SfIcons.GraphicEq
+                    ProSoundMode.PANORAMIC_ATMOS -> SfIcons.SurroundSound
+                    ProSoundMode.MASTER_ENHANCE -> SfIcons.AutoAwesome
+                    ProSoundMode.SURROUND_5_1 -> SfIcons.SurroundSound
+                    ProSoundMode.TUBE_HIFI -> SfIcons.Tune
+                    ProSoundMode.LIVE_CONCERT -> SfIcons.MusicNote
+                },
+                title = "${mode.title}  ·  ${mode.badge}",
+                subtitle = mode.description,
+                trailing = {
+                    if (selected) {
+                        Icon(
+                            imageVector = SfIcons.Check,
+                            contentDescription = "已启用",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                },
+                onClick = { ProSoundBus.selectMode(mode) },
+            )
+        }
+    }
+
+    if (cfg.isActive) {
+        SettingsGroup(
+            header = "专业调音台精调",
+            footer = "实时微调当前音效模式的空间声场、5.1 后环绕沉浸度、LFE 低频、中置人声与母带泛音参数。",
+        ) {
+            SliderRow(
+                icon = SfIcons.SurroundSound,
+                title = "全景声场深度",
+                subtitle = "Mid/Side 高频展宽与声像定位宽度",
+                value = "${(cfg.spatialDepth * 100).roundToInt()}%",
+                sliderValue = cfg.spatialDepth,
+                onSliderValue = { ProSoundBus.update { c -> c.copy(spatialDepth = it) } },
+                valueRange = 0f..1f,
+                steps = 19,
+            )
+            RowDivider()
+            SliderRow(
+                icon = SfIcons.SurroundSound,
+                title = "5.1 环绕沉浸度",
+                subtitle = "双耳交叉馈送 (BS2B) + 后置去相关环绕反射",
+                value = "${(cfg.surroundImmersion * 100).roundToInt()}%",
+                sliderValue = cfg.surroundImmersion,
+                onSliderValue = { ProSoundBus.update { c -> c.copy(surroundImmersion = it) } },
+                valueRange = 0f..1f,
+                steps = 19,
+            )
+            RowDivider()
+            SliderRow(
+                icon = SfIcons.GraphicEq,
+                title = "LFE 低频下潜冲击",
+                subtitle = "115 Hz 以下单声道紧致低频动态强化",
+                value = "${(cfg.bassPunch * 100).roundToInt()}%",
+                sliderValue = cfg.bassPunch,
+                onSliderValue = { ProSoundBus.update { c -> c.copy(bassPunch = it) } },
+                valueRange = 0f..1f,
+                steps = 19,
+            )
+            RowDivider()
+            SliderRow(
+                icon = SfIcons.Tune,
+                title = "中置人声清晰度",
+                subtitle = "2.8–6.5 kHz 中置声道人声结像突出",
+                value = "${(cfg.vocalClarity * 100).roundToInt()}%",
+                sliderValue = cfg.vocalClarity,
+                onSliderValue = { ProSoundBus.update { c -> c.copy(vocalClarity = it) } },
+                valueRange = 0f..1f,
+                steps = 19,
+            )
+            RowDivider()
+            SliderRow(
+                icon = SfIcons.AutoAwesome,
+                title = "至臻母带空气感",
+                subtitle = "10.5 kHz+ 泛音激励与录音室细节还原",
+                value = "${(cfg.masterAir * 100).roundToInt()}%",
+                sliderValue = cfg.masterAir,
+                onSliderValue = { ProSoundBus.update { c -> c.copy(masterAir = it) } },
+                valueRange = 0f..1f,
+                steps = 19,
+            )
+            RowDivider()
+            SliderRow(
+                icon = SfIcons.Tune,
+                title = "电子管胆机温润度",
+                subtitle = "偶次谐波电子管模拟染色，减少听觉疲劳",
+                value = "${(cfg.tubeWarmth * 100).roundToInt()}%",
+                sliderValue = cfg.tubeWarmth,
+                onSliderValue = { ProSoundBus.update { c -> c.copy(tubeWarmth = it) } },
+                valueRange = 0f..1f,
+                steps = 19,
+            )
+            RowDivider()
+            SettingsRow(
+                icon = SfIcons.Check,
+                title = "恢复当前模式默认调音",
+                subtitle = "将上方 6 项参数重置为「${cfg.mode.title}」推荐值",
+                onClick = { ProSoundBus.selectMode(cfg.mode) },
+            )
         }
     }
 }

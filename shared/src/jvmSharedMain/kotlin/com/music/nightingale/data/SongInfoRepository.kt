@@ -61,11 +61,17 @@ object SongInfoRepository {
         install(HttpTimeout) { requestTimeoutMillis = 15_000 }
     }
 
+    /** Hook installed by :app to populate song info from domestic sources (NetEase, Bilibili, KuGou, Soda, local). */
+    @Volatile
+    var domesticLoader: (suspend (Song) -> SongInfo?)? = null
+
     suspend fun load(song: Song): SongInfo = withContext(Dispatchers.IO) {
-        // YouTube/Google are removed from this build. Keep the album metadata
-        // the domestic source already gave us and do not contact youtube.com
-        // for view/like/credit data.
-        SongInfo(album = song.albumName)
+        runCatching { domesticLoader?.invoke(song) }.getOrNull()?.let { return@withContext it }
+        val fallbackCredits = buildList {
+            if (song.artist.isNotBlank()) add(SongCredit("艺人", listOf(song.artist)))
+            song.durationText?.takeIf { it.isNotBlank() }?.let { add(SongCredit("时长", listOf(it))) }
+        }
+        SongInfo(album = song.albumName, credits = fallbackCredits)
     }
 
     private suspend fun fetchCredits(videoId: String): List<SongCredit> {

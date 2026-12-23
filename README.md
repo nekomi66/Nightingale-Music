@@ -113,6 +113,10 @@ Release / APK 签名配置见 `keystore.properties.example` 与 `.github/workflo
 - [NeriPlayer](https://github.com/cwuom/NeriPlayer) — GPL-3.0（网易云 / Bilibili / Navidrome 多源、歌词与同步）
 - [BoomingMusic](https://github.com/mardous/BoomingMusic) — GPL-3.0（本地曲库、均衡器、ReplayGain 等）
 - [MonsterMusic](https://github.com/ZTFtrue/MonsterMusic) — Apache-2.0（DSP、频谱、变速变调参考）
+- [JamesDSP](https://github.com/james34602/JamesDSPManager) — GPL-3.0（专业音效台：双耳交叉馈送、动态低频、立体声展宽与胆机谐波理念参考）
+- [Airwindows](https://github.com/airwindows/airwindows) — MIT（至臻母带泛音激励、空气感高频与透明软拐点动态处理理念参考）
+- [BS2B](https://bs2b.sourceforge.net/) — MIT（Bauer 双耳声学头影交叉馈送模型参考）
+- [Freeverb](https://ccrma.stanford.edu/~jos/pasp/Freeverb.html) — Public Domain（全景声与演唱会厅堂早期反射混响拓扑参考）
 - [Auralis](https://github.com/matiaszanolli/Auralis) — Auto-Mastering 与声学特征理念参考
 - [MeloX-Third/MeloX-Android](https://github.com/MeloX-Third/MeloX-Android) — 汽水音乐账号 / 权益接口与酷狗每日领取语义参考
 - [guowenye/qishui-api](https://github.com/guowenye/qishui-api) — MIT，汽水音乐 PC 接口与 Cookie 登录参考

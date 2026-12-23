@@ -48,9 +48,12 @@ object AppleMusicCanvas {
 
     fun search(title: String, artist: String, album: String?): CanvasArtwork? {
         val bearer = token() ?: return null
-        val storefronts = if (storefront == "cn") listOf("cn", "us") else listOf(storefront, "cn")
+        val storefronts = listOf(storefront, "cn", "us", "hk").distinct()
         for (sf in storefronts) {
-            searchInStorefront(sf, bearer, title, artist, album)?.let { return it }
+            searchInStorefront(sf, bearer, title, artist, album, includeAlbumInTerm = true)?.let { return it }
+            if (!album.isNullOrBlank()) {
+                searchInStorefront(sf, bearer, title, artist, album, includeAlbumInTerm = false)?.let { return it }
+            }
         }
         return null
     }
@@ -61,14 +64,16 @@ object AppleMusicCanvas {
         title: String,
         artist: String,
         album: String?,
+        includeAlbumInTerm: Boolean = true,
     ): CanvasArtwork? {
+        val cleanTitle = title.stripEditionSuffix()
         val term = buildString {
-            if (!title.contains(artist, ignoreCase = true)) append(artist).append(' ')
-            append(title)
-            if (!album.isNullOrBlank() && !title.contains(album, ignoreCase = true)) {
-                append(' ').append(album)
+            if (!cleanTitle.contains(artist, ignoreCase = true)) append(artist).append(' ')
+            append(cleanTitle)
+            if (includeAlbumInTerm && !album.isNullOrBlank() && !cleanTitle.contains(album, ignoreCase = true)) {
+                append(' ').append(album.stripEditionSuffix())
             }
-        }
+        }.trim()
 
         val url = "$AMP/$sf/search".toHttpUrl().newBuilder()
             .addQueryParameter("term", term)
@@ -114,7 +119,7 @@ object AppleMusicCanvas {
             }
 
             val albumId = albumId(song) ?: continue
-            fetchAlbum(albumId, bearer, songName, songArtist)?.let { return it }
+            fetchAlbum(sf, albumId, bearer, songName, songArtist)?.let { return it }
         }
         return null
     }
@@ -128,48 +133,50 @@ object AppleMusicCanvas {
     fun searchAlbum(album: String, artist: String): CanvasArtwork? {
         val bearer = token() ?: return null
         val term = if (album.contains(artist, ignoreCase = true)) album else "$artist $album"
+        val storefronts = listOf(storefront, "cn", "us", "hk").distinct()
 
-        val url = "$AMP/$storefront/search".toHttpUrl().newBuilder()
-            .addQueryParameter("term", term)
-            .addQueryParameter("types", "albums")
-            .addQueryParameter("limit", "10")
-            .addQueryParameter("extend", "editorialVideo")
-            .build()
-            .toString()
+        for (sf in storefronts) {
+            val url = "$AMP/$sf/search".toHttpUrl().newBuilder()
+                .addQueryParameter("term", term)
+                .addQueryParameter("types", "albums")
+                .addQueryParameter("limit", "10")
+                .addQueryParameter("extend", "editorialVideo")
+                .build()
+                .toString()
 
-        val body = get(url, bearer) ?: return null
-        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
-        val hits = root["results"]?.jsonObject
-            ?.get("albums")?.jsonObject
-            ?.get("data")?.jsonArray
-            ?: return null
+            val body = get(url, bearer) ?: continue
+            val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: continue
+            val hits = root["results"]?.jsonObject
+                ?.get("albums")?.jsonObject
+                ?.get("data")?.jsonArray
+                ?: continue
 
-        val ranked = hits.mapNotNull { hit ->
-            val record = hit as? JsonObject ?: return@mapNotNull null
-            // An album is its own "album" as far as the scoring goes, which is
-            // what keeps a deluxe edition from outranking the plain one.
-            val score = score(record, album, artist, album, albumIsSelf = true)
-                ?: return@mapNotNull null
-            score to record
-        }.sortedByDescending { it.first }
+            val ranked = hits.mapNotNull { hit ->
+                val record = hit as? JsonObject ?: return@mapNotNull null
+                val score = score(record, album, artist, album, albumIsSelf = true)
+                    ?: return@mapNotNull null
+                score to record
+            }.sortedByDescending { it.first }
 
-        for ((score, record) in ranked) {
-            if (score < MIN_SCORE) break
-            val attributes = record["attributes"]?.jsonObject ?: continue
-            val name = attributes["name"]?.jsonPrimitive?.contentOrNull
-            if (name != null && isCompilation(name)) continue
-            val video = attributes["editorialVideo"]?.jsonObject ?: continue
-            val (primary, alternate) = motionUrls(video) ?: continue
+            for ((score, record) in ranked) {
+                if (score < MIN_SCORE) break
+                val attributes = record["attributes"]?.jsonObject ?: continue
+                val name = attributes["name"]?.jsonPrimitive?.contentOrNull
+                if (name != null && isCompilation(name)) continue
+                val video = attributes["editorialVideo"]?.jsonObject ?: continue
+                val (primary, alternate) = motionUrls(video) ?: continue
 
-            Log.d(TAG, "motion artwork for album '$name'")
-            return CanvasArtwork(
-                url = primary,
-                fallbackUrl = alternate,
-                title = name,
-                artist = attributes["artistName"]?.jsonPrimitive?.contentOrNull,
-                album = name,
-                source = CanvasSource.APPLE,
-            )
+                Log.d(TAG, "motion artwork for album '$name' ($sf)")
+                return CanvasArtwork(
+                    url = primary,
+                    fallbackUrl = alternate,
+                    title = name,
+                    artist = attributes["artistName"]?.jsonPrimitive?.contentOrNull,
+                    album = name,
+                    source = CanvasSource.APPLE,
+                    portraitUrl = tallUrl(video),
+                )
+            }
         }
         return null
     }
@@ -210,26 +217,31 @@ object AppleMusicCanvas {
         val wanted = splitArtists(artist)
         val credited = splitArtists(hitArtist)
         if (wanted.isEmpty() || credited.isEmpty()) return null
-        if (!wanted.all { want -> credited.any { it == want } }) return null
+        val matchedArtists = wanted.count { want ->
+            credited.any { got ->
+                got == want || (want.length >= 2 && got.length >= 2 && (got.contains(want) || want.contains(got)))
+            }
+        }
+        if (matchedArtists == 0) return null
 
-        var score = 10
+        var score = if (matchedArtists == wanted.size) 12 else 8
 
-        val wantTitle = title.normalizeForMatch()
-        val hitTitle = hitName.normalizeForMatch()
+        val wantTitle = title.stripEditionSuffix().normalizeForMatch()
+        val hitTitle = hitName.stripEditionSuffix().normalizeForMatch()
         score += when {
             hitTitle == wantTitle -> 15
-            hitTitle.contains(wantTitle) || wantTitle.contains(hitTitle) -> 7
+            hitTitle.contains(wantTitle) || wantTitle.contains(hitTitle) -> 9
             // Same artist, different song. Apple returns these freely and
             // they are exactly the mismatch that has to be kept out.
-            else -> -10
+            else -> -12
         }
 
         if (!album.isNullOrBlank() && hitAlbum.isNotBlank()) {
-            val wantAlbum = album.normalizeForMatch()
-            val gotAlbum = hitAlbum.normalizeForMatch()
+            val wantAlbum = album.stripEditionSuffix().normalizeForMatch()
+            val gotAlbum = hitAlbum.stripEditionSuffix().normalizeForMatch()
             score += when {
                 gotAlbum == wantAlbum -> 20
-                gotAlbum.contains(wantAlbum) || wantAlbum.contains(gotAlbum) -> 10
+                gotAlbum.contains(wantAlbum) || wantAlbum.contains(gotAlbum) -> 12
                 else -> 0
             }
         }
@@ -283,12 +295,13 @@ object AppleMusicCanvas {
     }
 
     private fun fetchAlbum(
+        sf: String,
         albumId: String,
         bearer: String,
         songTitle: String?,
         songArtist: String?,
     ): CanvasArtwork? {
-        val url = "$AMP/$storefront/albums/$albumId".toHttpUrl().newBuilder()
+        val url = "$AMP/$sf/albums/$albumId".toHttpUrl().newBuilder()
             .addQueryParameter("extend", "editorialVideo")
             .build()
             .toString()
@@ -305,7 +318,7 @@ object AppleMusicCanvas {
         val video = attributes["editorialVideo"]?.jsonObject ?: return null
         val (primary, alternate) = motionUrls(video) ?: return null
 
-        Log.d(TAG, "motion artwork on album '$albumName' ($albumId)")
+        Log.d(TAG, "motion artwork on album '$albumName' ($albumId, $sf)")
         return CanvasArtwork(
             url = primary,
             fallbackUrl = alternate,
@@ -352,21 +365,6 @@ object AppleMusicCanvas {
     /** Tokens the catalog API has already turned down. See [get]. */
     private val rejected = mutableSetOf<String>()
 
-    /**
-     * The anonymous bearer token the Apple Music web player uses for catalog
-     * reads. It isn't published anywhere and rotates every few weeks, so it is
-     * read the way the browser gets it: load the web player, find the JS
-     * bundle it pulls in, and pick the token out of it. Held until shortly
-     * before it expires.
-     *
-     * The bundle ships several unrelated JWTs and only the web player's own is
-     * accepted here — the others come back 401 — so this picks by issuer
-     * rather than taking the first one that parses.
-     *
-     * A failed scrape backs off for [TOKEN_RETRY_MS] rather than retrying per
-     * track: if Apple has changed the page shape, hammering it on every skip
-     * fixes nothing and makes every canvas lookup pay for the round trip.
-     */
     @Synchronized
     private fun token(): String? {
         val now = System.currentTimeMillis()
@@ -375,12 +373,13 @@ object AppleMusicCanvas {
 
         val html = canvasGet(WEB_PLAYER_CN, mapOf("User-Agent" to CANVAS_UA))
             ?: canvasGet(WEB_PLAYER, mapOf("User-Agent" to CANVAS_UA))
-        val scripts = html?.let {
-            Regex("""/assets/index(?:-legacy)?[~-][A-Za-z0-9_-]+\.js""")
-                .findAll(it).map(MatchResult::value).distinct().toList()
+        val scripts = html?.let { page ->
+            val all = Regex("""/assets/[A-Za-z0-9._~-]+\.js""")
+                .findAll(page).map(MatchResult::value).distinct().toList()
+            all.sortedByDescending { it.contains("index", ignoreCase = true) }
         }.orEmpty()
 
-        for (path in scripts) {
+        for (path in scripts.take(8)) {
             val script = canvasGet("https://music.apple.com$path", mapOf("User-Agent" to CANVAS_UA))
                 ?: continue
             val candidates = Regex("""ey[A-Za-z0-9_-]+\.ey[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+""")

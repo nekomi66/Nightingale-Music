@@ -128,10 +128,94 @@ object NeriLyricsBridge {
     ): List<LyricLine>? = when (source) {
         LyricsSource.NETEASE_YRC -> fetchNeteaseLyrics(videoId, title, artist, durationMs)
         LyricsSource.KUGOU_KRC -> fetchKugouKrcLyrics(title, artist, durationMs)
-        LyricsSource.QQ_QRC -> fetchQqLyrics(title, artist)
+        LyricsSource.QQ_QRC -> fetchQqLyrics(title, artist, durationMs)
         LyricsSource.BILIBILI_CC -> fetchBilibiliCcLyrics(videoId)
         LyricsSource.SUBSONIC_LYRICS -> fetchSubsonicLyrics(videoId, title, artist)
         else -> null
+    }
+
+    private val VERSION_MARKERS = listOf(
+        "live", "现场", "演唱会", "翻唱", "cover", "dj", "remix", "伴奏",
+        "instrumental", "纯音乐", "demo", "片段", "变速", "slowed", "sped up",
+        "acoustic", "吉他版", "钢琴版", "女生版", "男生版", "合唱",
+    )
+
+    private val ARTIST_SPLIT = Regex("""\s*(?:,|/|、|&|\+|×|\bx\b|\bfeat\.?\b|\bft\.?\b|\bwith\b)\s*""", RegexOption.IGNORE_CASE)
+
+    private fun normalizeLyricToken(raw: String): String =
+        raw.lowercase(java.util.Locale.ROOT)
+            .replace(Regex("""[（(\[【][^）)\]】]*[）)\]】]"""), " ")
+            .replace(Regex("""[^\p{L}\p{Nd}\s]"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+
+    private fun extractVersionTags(raw: String): Set<String> {
+        val lower = raw.lowercase(java.util.Locale.ROOT)
+        return VERSION_MARKERS.filterTo(LinkedHashSet()) { marker ->
+            if (marker.all { it.isLetter() || it == ' ' }) {
+                Regex("""\b${Regex.escape(marker)}\b""").containsMatchIn(lower)
+            } else {
+                lower.contains(marker)
+            }
+        }
+    }
+
+    /**
+     * Scores a lyrics search candidate against the playing track; returns null when the
+     * candidate is clearly a different recording/version (wrong artist, mismatched
+     * Live/Remix/Cover tag, or far-off duration).
+     */
+    private fun scoreLyricsCandidate(
+        wantTitle: String,
+        wantArtist: String,
+        wantDurationMs: Long,
+        candTitle: String,
+        candArtist: String,
+        candDurationMs: Long,
+    ): Int? {
+        val wantBase = normalizeLyricToken(wantTitle)
+        val candBase = normalizeLyricToken(candTitle)
+        if (wantBase.isBlank() || candBase.isBlank()) return null
+
+        var score = 0
+        score += when {
+            candBase == wantBase -> 50
+            candBase.contains(wantBase) || wantBase.contains(candBase) -> 28
+            else -> return null
+        }
+
+        // Artist verification: reject completely unrelated covers/homonyms
+        val wantArtists = wantArtist.split(ARTIST_SPLIT).map(::normalizeLyricToken).filter { it.isNotBlank() }
+        val candArtists = candArtist.split(ARTIST_SPLIT).map(::normalizeLyricToken).filter { it.isNotBlank() }
+        if (wantArtists.isNotEmpty() && candArtists.isNotEmpty()) {
+            val matchedCount = wantArtists.count { w ->
+                candArtists.any { c -> c == w || c.contains(w) || w.contains(c) }
+            }
+            if (matchedCount == 0) return null
+            score += if (matchedCount == wantArtists.size) 35 else 20
+        }
+
+        // Version tag parity (Live / DJ / Remix / Cover / Instrumental)
+        val wantTags = extractVersionTags(wantTitle)
+        val candTags = extractVersionTags(candTitle)
+        val unwantedExtraTags = candTags - wantTags
+        val missingWantedTags = wantTags - candTags
+        score -= unwantedExtraTags.size * 45
+        score -= missingWantedTags.size * 30
+        if (wantTags.isNotEmpty() && candTags.containsAll(wantTags)) score += 15
+
+        // Duration verification
+        if (wantDurationMs > 0L && candDurationMs > 0L) {
+            val diffMs = abs(candDurationMs - wantDurationMs)
+            when {
+                diffMs <= 2_500L -> score += 30
+                diffMs <= 6_000L -> score += 18
+                diffMs <= 12_000L -> score += 5
+                diffMs <= 20_000L -> score -= 25
+                else -> return null
+            }
+        }
+        return score.takeIf { it >= 35 }
     }
 
     private suspend fun fetchNeteaseLyrics(
@@ -145,12 +229,18 @@ object NeriLyricsBridge {
             if (SourceRegistry.config(configId)?.kind == SourceKind.NETEASE) trackId.toLongOrNull() else null
         }
         val songId = directId ?: run {
-            val candidates = NeteaseClient.searchSongs("$title $artist".trim(), limit = 6)
-            candidates.minByOrNull { c ->
-                val durDiff = if (durationMs > 0L && c.durationMs > 0L) abs(c.durationMs - durationMs) else 0L
-                val titlePenalty = if (c.title.equals(title, ignoreCase = true)) 0L else 5_000L
-                durDiff + titlePenalty
-            }?.id
+            val candidates = NeteaseClient.searchSongs("$title $artist".trim(), limit = 8)
+            candidates.mapNotNull { c ->
+                val s = scoreLyricsCandidate(
+                    wantTitle = title,
+                    wantArtist = artist,
+                    wantDurationMs = durationMs,
+                    candTitle = c.title,
+                    candArtist = c.artist,
+                    candDurationMs = c.durationMs,
+                ) ?: return@mapNotNull null
+                s to c.id
+            }.maxByOrNull { it.first }?.second
         } ?: return null
 
         val payload = NeteaseClient.getLyrics(songId) ?: return null
@@ -179,9 +269,32 @@ object NeriLyricsBridge {
             }
             val candidates = org.json.JSONObject(searchBody).optJSONArray("candidates") ?: return@runCatching null
             if (candidates.length() == 0) return@runCatching null
-            val first = candidates.optJSONObject(0) ?: return@runCatching null
-            val id = first.optString("id")
-            val accesskey = first.optString("accesskey")
+            var bestObj: org.json.JSONObject? = null
+            var bestScore = Int.MIN_VALUE
+            val limit = minOf(candidates.length(), 10)
+            for (i in 0 until limit) {
+                val obj = candidates.optJSONObject(i) ?: continue
+                val candSong = obj.optString("song").ifBlank { title }
+                val candSinger = obj.optString("singer").ifBlank { artist }
+                val candDur = obj.optLong("duration", 0L)
+                val baseScore = scoreLyricsCandidate(
+                    wantTitle = title,
+                    wantArtist = artist,
+                    wantDurationMs = durationMs,
+                    candTitle = candSong,
+                    candArtist = candSinger,
+                    candDurationMs = candDur,
+                ) ?: continue
+                val kugouBonus = (obj.optInt("score", 0) / 10).coerceIn(0, 6)
+                val total = baseScore + kugouBonus
+                if (total > bestScore) {
+                    bestScore = total
+                    bestObj = obj
+                }
+            }
+            val picked = bestObj ?: return@runCatching null
+            val id = picked.optString("id")
+            val accesskey = picked.optString("accesskey")
             if (id.isBlank() || accesskey.isBlank()) return@runCatching null
 
             val dlReq = okhttp3.Request.Builder()
@@ -258,13 +371,14 @@ object NeriLyricsBridge {
     private suspend fun fetchQqLyrics(
         title: String,
         artist: String,
+        durationMs: Long,
     ): List<LyricLine>? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         runCatching {
             val keyword = "$title $artist".trim()
             if (keyword.isBlank()) return@runCatching null
             val enc = java.net.URLEncoder.encode(keyword, "UTF-8")
             val searchReq = okhttp3.Request.Builder()
-                .url("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=$enc&format=json&n=5")
+                .url("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=$enc&format=json&n=8")
                 .header("Referer", "https://y.qq.com/")
                 .header("User-Agent", "Mozilla/5.0")
                 .build()
@@ -275,11 +389,43 @@ object NeriLyricsBridge {
             val list = org.json.JSONObject(stripJsonp(searchBody))
                 .optJSONObject("data")?.optJSONObject("song")?.optJSONArray("list") ?: return@runCatching null
             if (list.length() == 0) return@runCatching null
-            val songmid = list.optJSONObject(0)?.optString("songmid").orEmpty()
-            if (songmid.isBlank()) return@runCatching null
+            var bestMid = ""
+            var bestScore = Int.MIN_VALUE
+            for (i in 0 until minOf(list.length(), 8)) {
+                val item = list.optJSONObject(i) ?: continue
+                val mid = item.optString("songmid")
+                if (mid.isBlank()) continue
+                val candName = item.optString("songname")
+                val singersArr = item.optJSONArray("singer")
+                val candSinger = buildString {
+                    if (singersArr != null) {
+                        for (s in 0 until singersArr.length()) {
+                            val n = singersArr.optJSONObject(s)?.optString("name").orEmpty()
+                            if (n.isNotBlank()) {
+                                if (isNotEmpty()) append(" / ")
+                                append(n)
+                            }
+                        }
+                    }
+                }
+                val candDurMs = item.optLong("interval", 0L) * 1000L
+                val s = scoreLyricsCandidate(
+                    wantTitle = title,
+                    wantArtist = artist,
+                    wantDurationMs = durationMs,
+                    candTitle = candName,
+                    candArtist = candSinger,
+                    candDurationMs = candDurMs,
+                ) ?: continue
+                if (s > bestScore) {
+                    bestScore = s
+                    bestMid = mid
+                }
+            }
+            if (bestMid.isBlank()) return@runCatching null
 
             val lrcReq = okhttp3.Request.Builder()
-                .url("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=$songmid&format=json&nobase64=1")
+                .url("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=$bestMid&format=json&nobase64=1")
                 .header("Referer", "https://y.qq.com/")
                 .header("User-Agent", "Mozilla/5.0")
                 .build()

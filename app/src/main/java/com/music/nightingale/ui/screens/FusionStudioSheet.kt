@@ -84,6 +84,7 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 
 private enum class FusionTab(val label: String) {
+    PRO_SOUND("专业音效台"),
     SOURCES("多源·签到"),
     EQ15("15段EQ·AutoEQ"),
     AURALIS("Auralis母带"),
@@ -94,6 +95,7 @@ private enum class FusionTab(val label: String) {
 
 @Composable
 private fun tabIconFor(tab: FusionTab) = when (tab) {
+    FusionTab.PRO_SOUND -> com.music.nightingale.ui.icons.SfIcons.SurroundSound
     FusionTab.SOURCES -> com.music.nightingale.ui.icons.SfIcons.MusicNote
     FusionTab.EQ15 -> com.music.nightingale.ui.icons.SfIcons.GraphicEq
     FusionTab.AURALIS -> com.music.nightingale.ui.icons.SfIcons.AutoAwesome
@@ -111,7 +113,7 @@ private fun tabIconFor(tab: FusionTab) = when (tab) {
 fun FusionStudioDialog(
     onDismiss: () -> Unit,
 ) {
-    var selectedTab by remember { mutableStateOf(FusionTab.SOURCES) }
+    var selectedTab by remember { mutableStateOf(FusionTab.PRO_SOUND) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -149,7 +151,7 @@ fun FusionStudioDialog(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "多源曲库 · 自动签到 · 15 段均衡器 · 母带与 DSP · 云端同步",
+                                text = "专业智能音效台 · 全景声 · 5.1 环绕 · 至臻母带 · 15 段均衡器 · 多源曲库",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -220,6 +222,7 @@ fun FusionStudioDialog(
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             when (tab) {
+                                FusionTab.PRO_SOUND -> ProSoundConsoleSection(topSpacing = 6.dp)
                                 FusionTab.SOURCES -> SourcesAndLyricsTab()
                                 FusionTab.EQ15 -> BoomingEq15Tab()
                                 FusionTab.AURALIS -> AuralisMasteringTab()

@@ -747,12 +747,14 @@ object SodaMusicClient {
         if (current.deviceId.isNotBlank() && current.installId.isNotBlank() && current.cdid.isNotBlank()) {
             return@withContext SodaDeviceIdentity(current.deviceId, current.installId, current.cdid)
         }
-        val registered = runCatching { registerSodaDevice(cdid) }.getOrNull()
+        val registered = runCatching { registerSodaDevice(cdid, DEFAULT_API_HOST) }.getOrNull()
+            ?: runCatching { registerSodaDevice(cdid, FALLBACK_API_HOST) }.getOrNull()
         val identity = if (registered != null) {
             SodaDeviceIdentity(registered.deviceId, registered.installId, cdid)
         } else {
             val iid = current.installId.ifBlank { SodaMusicStore.installId() }
-            SodaDeviceIdentity(current.deviceId, iid, cdid)
+            val fallbackDid = current.deviceId.ifBlank { generateFallbackDeviceId() }
+            SodaDeviceIdentity(fallbackDid, iid, cdid)
         }
         SodaMusicStore.saveDeviceIdentity(
             deviceId = identity.deviceId,
@@ -764,7 +766,16 @@ object SodaMusicClient {
         identity
     }
 
-    private suspend fun registerSodaDevice(cdid: String): SodaRegisteredDevice? =
+    private fun generateFallbackDeviceId(): String {
+        val random = java.security.SecureRandom()
+        val value = 7_000_000_000_000_000L + (random.nextLong() and Long.MAX_VALUE) % 900_000_000_000_000L
+        return value.toString()
+    }
+
+    private suspend fun registerSodaDevice(
+        cdid: String,
+        host: String = DEFAULT_API_HOST,
+    ): SodaRegisteredDevice? =
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
             val header = JSONObject().apply {
@@ -797,7 +808,7 @@ object SodaMusicClient {
                 put("gen_time", now)
                 put("magic_tag", "ss_app_log")
             }.toString()
-            val url = (DEFAULT_API_HOST + "/service/2/desktop/device_register/")
+            val url = (host + "/service/2/desktop/device_register/")
                 .toHttpUrl().newBuilder()
                 .addQueryParameter("aid", "386088")
                 .addQueryParameter("channel", "official")
@@ -881,7 +892,7 @@ object SodaMusicClient {
         val form = buildSodaQrPollForm(handle.token)
         val response = passportRequest(pollUrl, cookies, form)
         cookies = sodaAbsorbCookies(cookies, response.setCookies, System.currentTimeMillis())
-        var decision = classifySodaQrPoll(
+        val decision = classifySodaQrPoll(
             body = response.body,
             cookies = cookies,
             initialCookies = handle.initialCookies,
@@ -893,15 +904,10 @@ object SodaMusicClient {
             var location = response.location ?: decision.redirectUrl
             var currentBase = pollUrl
             var hops = 0
-            while (sodaSessionCredential(cookies, handle.initialCookies) == null &&
-                !location.isNullOrBlank() && hops < 6
-            ) {
-                val next = resolveSodaCallbackUrl(currentBase, location)
-                    ?: return@withContext SodaQrPollResult(
-                        status = SodaQrStatus.ERROR,
-                        cookies = cookies,
-                        message = "汽水音乐返回了无效的登录回调",
-                    )
+            // Always follow trusted SSO redirect callbacks (up to 6 hops) so all
+            // domain cookies (sessionid, sid_tt, sid_guard, uid_tt) are absorbed.
+            while (!location.isNullOrBlank() && hops < 6) {
+                val next = resolveSodaCallbackUrl(currentBase, location) ?: break
                 val callback = passportRequest(next, cookies, callback = true)
                 cookies = sodaAbsorbCookies(cookies, callback.setCookies, System.currentTimeMillis())
                 currentBase = next
@@ -915,16 +921,20 @@ object SodaMusicClient {
                 return@withContext SodaQrPollResult(
                     status = SodaQrStatus.VERIFICATION_FAILED,
                     cookies = cookies,
-                    message = "扫码已确认，但未拿到有效的登录 Cookie，请刷新二维码重试",
+                    message = "扫码已确认，但未拿到有效的登录 Cookie，请刷新二维码或切换网页登录",
                 )
             }
             val session = verifySession(header)
                 ?: return@withContext SodaQrPollResult(
                     status = SodaQrStatus.VERIFICATION_FAILED,
                     cookies = cookies,
-                    message = "扫码成功但汽水音乐账号校验失败，请刷新二维码重试",
+                    message = "扫码成功但汽水音乐账号校验失败，请刷新二维码或切换网页登录",
                 )
             SodaMusicStore.saveCookie(header)
+            if (session.nickname.isNotBlank()) {
+                val cfg = SodaMusicStore.state.value
+                SodaMusicStore.recordCheckIn(cfg.lastCheckInDay, cfg.lastCheckInMessage, session.nickname)
+            }
             return@withContext SodaQrPollResult(
                 status = SodaQrStatus.CONFIRMED,
                 cookies = cookies,
@@ -956,8 +966,16 @@ object SodaMusicClient {
     ): PassportHttpResponse {
         val builder = Request.Builder()
             .url(url)
-            .header("Accept", "application/json")
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Accept-Language", "zh-CN,zh;q=0.9")
+            .header("Origin", "https://music.douyin.com")
+            .header("Referer", "https://music.douyin.com/")
             .header("User-Agent", PASSPORT_UA)
+        val csrf = cookies["passport_csrf_token"]?.takeIf { it.isNotBlank() }
+            ?: cookies["passport_csrf_token_default"]?.takeIf { it.isNotBlank() }
+        if (csrf != null) {
+            builder.header("x-tt-passport-csrf-token", csrf)
+        }
         if (cookies.isNotEmpty()) builder.header("Cookie", sodaCookieHeader(cookies))
         if (form != null) {
             val body = FormBody.Builder().apply {
@@ -981,74 +999,129 @@ object SodaMusicClient {
     }
 
     /**
-     * Validates the Cookie against the real account endpoint. A non-empty
-     * `sessionid` is not proof of login: Douyin also sets device cookies such
-     * as `ttwid` that would otherwise be mistaken for a session.
+     * Validates the Cookie against the real account endpoint (`/luna/pc/me`, with
+     * `/passport/web/account/info/` fallback). A non-empty `sessionid` is not proof
+     * of login: Douyin also sets device cookies such as `ttwid` that would otherwise
+     * be mistaken for a session.
      */
     suspend fun verifySession(
         cookie: String = SodaMusicStore.state.value.cookie,
     ): SodaSession? = withContext(Dispatchers.IO) {
         if (cookie.isBlank()) return@withContext null
-        ensureDeviceIdentity()
+        val identity = ensureDeviceIdentity()
+        val query = buildMap {
+            put("aid", SODA_AID)
+            if (identity.deviceId.isNotBlank()) put("device_id", identity.deviceId)
+            if (identity.installId.isNotBlank()) put("iid", identity.installId)
+            if (identity.cdid.isNotBlank()) put("cdid", identity.cdid)
+            put("device_platform", "PC")
+            put("version_code", "3.7.0")
+            put("version_name", "3.7.0")
+            put("channel", "official")
+            put("os", "Windows")
+        }
         val raw = requestLuna(
             path = "/luna/pc/me",
-            query = buildMap {
-                put("aid", "386088")
-                SodaMusicStore.state.value.let { device ->
-                    if (device.deviceId.isNotBlank()) put("device_id", device.deviceId)
-                    if (device.installId.isNotBlank()) put("iid", device.installId)
-                    if (device.cdid.isNotBlank()) put("cdid", device.cdid)
-                }
-                put("device_platform", "PC")
-                put("version_code", "3.7.0")
-                put("version_name", "3.7.0")
-                put("channel", "official")
-                put("os", "Windows")
-            },
+            query = query,
             cookieOverride = cookie,
             userAgent = PC_UA,
         ) ?: run {
             currentCoroutineContext().ensureActive()
             requestLuna(
                 path = "/luna/pc/me",
-                query = buildMap {
-                    put("aid", "386088")
-                    SodaMusicStore.state.value.let { device ->
-                        if (device.deviceId.isNotBlank()) put("device_id", device.deviceId)
-                        if (device.installId.isNotBlank()) put("iid", device.installId)
-                        if (device.cdid.isNotBlank()) put("cdid", device.cdid)
-                    }
-                    put("device_platform", "PC")
-                    put("version_code", "3.7.0")
-                    put("version_name", "3.7.0")
-                    put("channel", "official")
-                    put("os", "Windows")
-                },
+                query = query,
                 hostOverride = FALLBACK_API_HOST,
                 cookieOverride = cookie,
                 userAgent = PC_UA,
             )
-        } ?: return@withContext null
-        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return@withContext null
+        }
+        raw?.let { parseLunaMeSession(it) }?.let { return@withContext it }
+
+        // Fallback: verify directly via ByteDance passport account info endpoint
+        currentCoroutineContext().ensureActive()
+        val passportUrl = "$DEFAULT_API_HOST/passport/web/account/info/".toHttpUrl().newBuilder()
+            .addQueryParameter("aid", SODA_AID)
+            .addQueryParameter("device_id", identity.deviceId)
+            .addQueryParameter("iid", identity.installId)
+            .addQueryParameter("cdid", identity.cdid)
+            .addQueryParameter("account_sdk_source", "web")
+            .addQueryParameter("is_from_ttaccountsdk", "1")
+            .build()
+            .toString()
+        val resp = passportRequest(
+            url = passportUrl,
+            cookies = parseCookieHeaderToMap(cookie),
+        )
+        if (resp.httpCode in 200..299 && resp.body.isNotBlank()) {
+            parsePassportAccountSession(resp.body)?.let { return@withContext it }
+        }
+        null
+    }
+
+    private fun parseLunaMeSession(raw: String): SodaSession? {
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         val code = when {
             root.has("status_code") -> root.optInt("status_code", 0)
             root.has("error_code") -> root.optInt("error_code", 0)
             else -> root.optJSONObject("status_info")?.optInt("code", 0) ?: 0
         }
-        if (code != 0) return@withContext null
+        if (code != 0) return null
+        val data = root.optJSONObject("data")
         val info = root.optJSONObject("my_info")
             ?: root.optJSONObject("user")
-            ?: root.optJSONObject("data")?.optJSONObject("my_info")
-            ?: root.optJSONObject("data")?.optJSONObject("user")
-            ?: return@withContext null
-        val id = info.optString("id").trim()
-        if (!Regex("\\d+").matches(id)) return@withContext null
-        SodaSession(
+            ?: data?.optJSONObject("my_info")
+            ?: data?.optJSONObject("user")
+            ?: data?.optJSONObject("user_info")
+            ?: return null
+        val id = listOf("id", "uid", "user_id", "user_id_str")
+            .map { info.optString(it).trim() }
+            .firstOrNull { Regex("\\d+").matches(it) }
+            ?: return null
+        val nickname = listOf("nickname", "name", "screen_name")
+            .map { info.optString(it).trim() }
+            .firstOrNull { it.isNotBlank() }
+            .orEmpty()
+        return SodaSession(
             id = id,
-            nickname = info.optString("nickname").trim(),
+            nickname = nickname,
             isVip = info.optBoolean("is_vip", false),
             vipStage = info.optString("vip_stage").trim(),
         )
+    }
+
+    private fun parsePassportAccountSession(raw: String): SodaSession? {
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        if (!root.optString("message").equals("success", ignoreCase = true) &&
+            root.optInt("error_code", 0) != 0
+        ) return null
+        val data = root.optJSONObject("data") ?: return null
+        val id = listOf("user_id_str", "user_id", "uid", "id")
+            .map { data.optString(it).trim() }
+            .firstOrNull { Regex("\\d+").matches(it) }
+            ?: return null
+        val nickname = listOf("name", "screen_name", "nickname")
+            .map { data.optString(it).trim() }
+            .firstOrNull { it.isNotBlank() }
+            .orEmpty()
+        return SodaSession(
+            id = id,
+            nickname = nickname,
+            isVip = false,
+            vipStage = "",
+        )
+    }
+
+    private fun parseCookieHeaderToMap(raw: String): Map<String, String> {
+        val map = LinkedHashMap<String, String>()
+        raw.split(';').forEach { part ->
+            val idx = part.indexOf('=')
+            if (idx > 0) {
+                val k = part.substring(0, idx).trim()
+                val v = part.substring(idx + 1).trim()
+                if (k.isNotEmpty() && v.isNotEmpty()) map[k] = v
+            }
+        }
+        return map
     }
 
     /** Reads the current account's commerce entitlements (membership, free-listening reward, activity VIP). */

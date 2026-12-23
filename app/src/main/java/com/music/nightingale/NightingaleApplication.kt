@@ -131,11 +131,15 @@ class NightingaleApplication : Application(), SingletonImageLoader.Factory, Conf
             com.music.nightingale.download.DownloadStore.migrateLegacyFolders(this)
             com.music.nightingale.playback.booming.Booming15BandEq.init(this)
             com.music.nightingale.playback.fusion.AuralisMasteringEngine.init(this)
+            com.music.nightingale.playback.fusion.ProSoundBus.init(this)
             com.music.nightingale.playback.fusion.MonsterAudioBus.init(this)
             com.music.nightingale.data.booming.ListenBrainzScrobbler.init(this)
             SourceRegistry.init(this)
-            com.music.nightingale.data.YtMusicRepository.domesticDelegate =
-                com.music.nightingale.data.neri.DomesticMusicBackend(this)
+            val domesticBackend = com.music.nightingale.data.neri.DomesticMusicBackend(this)
+            com.music.nightingale.data.YtMusicRepository.domesticDelegate = domesticBackend
+            com.music.nightingale.data.SongInfoRepository.domesticLoader = { song ->
+                domesticBackend.loadSongInfo(song)
+            }
             CanvasCache.init(this)
             CoroutineScope(Dispatchers.IO).launch {
                 runCatching { com.music.nightingale.data.domestic.AutoCheckInManager.runIfDue() }

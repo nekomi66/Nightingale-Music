@@ -403,7 +403,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val key = lyricsLookupKey(
             videoId, sources, AppSettings.lyricsSourceOrder.value, AppSettings.prioritizeSyllableSync.value,
         )
-        if (lyricsFor == key) return
+        val prevReq = currentLyricsRequest
+        val durationCorrected = prevReq != null &&
+            prevReq.videoId == videoId &&
+            durationMs > 0L &&
+            prevReq.durationMs > 0L &&
+            kotlin.math.abs(durationMs - prevReq.durationMs) > 8_000L
+        if (lyricsFor == key && !durationCorrected) return
         // The duration lands a beat after the track, and a database match needs
         // it. Turned away here rather than inside the job below: claiming the
         // lookup first and giving it up asynchronously means the very re-trigger
@@ -434,21 +440,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         _lyricsChecked.value = false
         lyricsJob = viewModelScope.launch {
-            // The file first, and without the duration gate below: a length is
-            // only needed to *match* a track against a stranger's database, and
-            // nothing is being matched here — these lyrics were written into
-            // this exact file, for this exact recording.
-            // Plain words from the file: shown at once, but they only stand in
-            // until a source answers with timing. Most taggers store lyrics
-            // untimed (an MP3's USLT nearly always is), and ending the lookup
-            // on them would cost every such file the synced lyrics it got
-            // before the file's own words were read at all.
             var embeddedPlain: List<LyricLine>? = null
             if (localUri != null) {
                 EmbeddedLyrics.forUri(getApplication(), localUri)?.let { embedded ->
+                    if (generation != lyricsGeneration) return@launch
                     _lyrics.value = embedded
-                    // No source to name: what the file records is the lyrics,
-                    // not which of the eight services they came from months ago.
                     _lyricsSource.value = null
                     _lyricsChecked.value = true
                     if (EmbeddedLyrics.isSynced(embedded)) return@launch
@@ -457,7 +453,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             if (durationMs <= 0L) {
                 // Duration arrives a beat after the track does; wait for it.
-                lyricsFor = null
+                if (generation == lyricsGeneration) lyricsFor = null
                 return@launch
             }
             val found = LyricsRepository.lyrics(
@@ -469,6 +465,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 },
                 onSourceCancelled = { source -> providerCancelled(generation, source) },
             )
+            if (generation != lyricsGeneration) return@launch
             val picked = selectedLyricsSource?.let(lyricsProviderResults::get)
             // The file's own words beat a stranger's untimed copy; only timing,
             // or a provider the listener picked by hand, displaces them.

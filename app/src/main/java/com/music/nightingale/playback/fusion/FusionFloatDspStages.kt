@@ -201,6 +201,7 @@ class MonsterFloatStage(
     private val fftImag = FloatArray(fftN)
     private val hann = FloatArray(fftN) { i -> (0.5 * (1.0 - cos(2.0 * PI * i / (fftN - 1)))).toFloat() }
     private val smoothBands = FloatArray(32)
+    private val rawBands = FloatArray(32)
     private val bandLoBin = IntArray(32)
     private val bandHiBin = IntArray(32)
     private var fftFrameCounter = 0
@@ -405,16 +406,28 @@ class MonsterFloatStage(
             val loBin = bandLoBin[b]
             val hiBin = bandHiBin[b]
             var peakMag = 0f
+            var sumSq = 0f
+            val span = (hiBin - loBin + 1).coerceAtLeast(1)
             for (k in loBin..hiBin) {
                 val mag = sqrt(fftReal[k] * fftReal[k] + fftImag[k] * fftImag[k]) / halfN
                 if (mag > peakMag) peakMag = mag
+                sumSq += mag * mag
             }
-            val db = (20.0 * log10(peakMag.toDouble().coerceAtLeast(1e-5))).toFloat()
-            val norm = ((db + 68f) / 56f).coerceIn(0f, 1f)
-            smoothBands[b] = if (norm > smoothBands[b]) {
-                smoothBands[b] * 0.28f + norm * 0.72f
+            val rmsMag = sqrt(sumSq / span)
+            val hybridMag = peakMag * 0.65f + rmsMag * 0.35f
+            // Gentle pink-noise perceptual tilt (+9 dB across 32 Hz..16 kHz) so treble dances with bass
+            val tiltDb = (b / 31f) * 9.5f
+            val db = (20.0 * log10(hybridMag.toDouble().coerceAtLeast(1e-5))).toFloat() + tiltDb
+            rawBands[b] = ((db + 64f) / 54f).coerceIn(0f, 1f)
+        }
+        for (b in 0 until 32) {
+            val prev = if (b > 0) rawBands[b - 1] else rawBands[b]
+            val next = if (b < 31) rawBands[b + 1] else rawBands[b]
+            val spatial = prev * 0.16f + rawBands[b] * 0.68f + next * 0.16f
+            smoothBands[b] = if (spatial > smoothBands[b]) {
+                smoothBands[b] * 0.34f + spatial * 0.66f
             } else {
-                smoothBands[b] * 0.78f + norm * 0.22f
+                smoothBands[b] * 0.80f + spatial * 0.20f
             }
         }
         MonsterAudioBus.publishSpectrum(smoothBands)

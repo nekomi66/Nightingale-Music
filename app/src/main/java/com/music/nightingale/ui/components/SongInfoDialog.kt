@@ -159,15 +159,16 @@ internal fun SongInfoDialog(song: Song, onDismiss: () -> Unit) {
 @Composable
 private fun SongInfoStandardRows(info: SongInfo?, song: Song) {
     val unavailable = stringResource(R.string.song_info_unavailable)
-    val rows = listOf(
-        R.string.song_info_album to (info?.album ?: song.albumName),
-        R.string.song_info_release_date to (info?.releaseDate ?: info?.releaseYear),
-        R.string.song_info_views to info?.views?.let(::compactCount),
-        R.string.song_info_likes to info?.likes,
-        R.string.song_info_comments to info?.comments,
+    val allRows = listOf(
+        Triple(R.string.song_info_album, info?.album ?: song.albumName, true),
+        Triple(R.string.song_info_release_date, info?.releaseDate ?: info?.releaseYear, info == null || (info.releaseDate ?: info.releaseYear) != null),
+        Triple(R.string.song_info_views, info?.views?.let(::compactCount), info == null || info.views != null),
+        Triple(R.string.song_info_likes, info?.likes, info == null || info.likes != null),
+        Triple(R.string.song_info_comments, info?.comments, info == null || info.comments != null),
     )
+    val rows = allRows.filter { it.third }
     Column {
-        rows.forEachIndexed { index, (label, value) ->
+        rows.forEachIndexed { index, (label, value, _) ->
             if (index > 0) AlertRule(Modifier.padding(start = 16.dp))
             SongInfoRow(
                 label = stringResource(label),

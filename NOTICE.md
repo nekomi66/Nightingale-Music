@@ -1,8 +1,9 @@
 # Modifications and Upstream Attribution
 
 Nightingale Music is a modified derivative of **BitChord** (GPL-3.0) and includes
-code or protocol references from NeriPlayer, BoomingMusic, MonsterMusic, Auralis,
-MeloX-Android, qishui-api, KuGouMusicApi, KuGouLiteVipAutoClaim and
+code or protocol/DSP references from NeriPlayer, BoomingMusic, MonsterMusic, Auralis,
+JamesDSP (GPL-3.0), Airwindows (MIT), BS2B (MIT), Freeverb (Public Domain),
+MeloX-Android, qishui-api, KuGouMusicApi, KuGouLiteVipAutoClaim,
 mygo-music-qishui, and kgcheckin. See `README.md` for the full attribution list.
 
 On 2026-12-22 the project was modified to:

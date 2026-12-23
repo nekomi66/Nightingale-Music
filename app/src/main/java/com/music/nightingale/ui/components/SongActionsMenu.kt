@@ -363,7 +363,13 @@ fun SongActionsMenu(
                 description = song.albumName,
             ) { onOpenAlbum(id) }
         }
-        when (val id = song.artistId) {
+        val resolvedArtistId = song.artistId?.takeIf { it.isNotBlank() }
+            ?: song.artist
+                .split('/', '、', ',', '&')
+                .firstOrNull { it.isNotBlank() }
+                ?.trim()
+                ?.let { "${com.music.nightingale.data.neri.DomesticMusicBackend.PREFIX_ARTIST_NAME}:$it" }
+        when (resolvedArtistId) {
             null -> if (resolvingLinks) {
                 LoadingActionRow(SfIcons.Artist, stringResource(R.string.open_artist), palette)
             }
@@ -372,7 +378,7 @@ fun SongActionsMenu(
                 stringResource(R.string.open_artist),
                 accent = palette.accent,
                 description = song.artist.takeIf { it.isNotBlank() },
-            ) { onOpenArtist(id) }
+            ) { onOpenArtist(resolvedArtistId) }
         }
         ActionRow(SfIcons.Info, stringResource(R.string.song_info), accent = palette.accent) {
             showingSongInfo = true

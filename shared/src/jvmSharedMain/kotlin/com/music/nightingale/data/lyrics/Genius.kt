@@ -50,7 +50,7 @@ object Genius {
      * which travels up as "no lyrics for this track" — indistinguishable from
      * a song Genius genuinely does not have.
      */
-    private const val USER_AGENT = "NightingaleMusic/1.20.1"
+    private const val USER_AGENT = "NightingaleMusic/1.22"
 
     private val json by lazy { Json { ignoreUnknownKeys = true; isLenient = true } }
 

@@ -40,6 +40,8 @@ class DspChain(
     currentTrackId: () -> String? = { null },
     val auralisStage: com.music.nightingale.playback.fusion.AuralisFloatStage =
         com.music.nightingale.playback.fusion.AuralisFloatStage(isAudible, currentTrackId),
+    val proSoundStage: com.music.nightingale.playback.fusion.ProSoundFloatStage =
+        com.music.nightingale.playback.fusion.ProSoundFloatStage(isAudible),
     val monsterStage: com.music.nightingale.playback.fusion.MonsterFloatStage =
         com.music.nightingale.playback.fusion.MonsterFloatStage(isAudible),
 ) : FloatAudioProcessor {
@@ -54,6 +56,7 @@ class DspChain(
         transition.configure(sampleRate, channelCount)
         loudness.configure(sampleRate, channelCount)
         auralisStage.configure(sampleRate, channelCount)
+        proSoundStage.configure(sampleRate, channelCount)
         monsterStage.configure(sampleRate, channelCount)
     }
 
@@ -97,6 +100,7 @@ class DspChain(
 
         loudness.process(block)
         auralisStage.process(block)
+        proSoundStage.process(block)
         monsterStage.process(block)
     }
 
@@ -107,6 +111,7 @@ class DspChain(
         transition.flush()
         loudness.flush()
         auralisStage.flush()
+        proSoundStage.flush()
         monsterStage.flush()
     }
 
@@ -117,6 +122,7 @@ class DspChain(
         transition.reset()
         loudness.reset()
         auralisStage.reset()
+        proSoundStage.reset()
         monsterStage.reset()
     }
 

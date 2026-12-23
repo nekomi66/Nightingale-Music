@@ -435,6 +435,98 @@ object MusicVideoEngine {
             kotlinx.coroutines.withTimeoutOrNull(1_500L) { neteaseDef.await() }
         }
 
+    private val MV_NOISE_WORDS = listOf(
+        "翻唱", "cover", "reaction", "反应", "解说", "合集", "串烧", "联唱",
+        "教程", "教学", "鬼畜", "游戏", "剪辑", "混剪", "伴奏", "卡拉ok",
+        "ktv", "试听", "dj", "片段", "直播", "饭拍", "钢琴", "吉他", "舞蹈", "翻跳",
+    )
+
+    private val MV_OFFICIAL_WORDS = listOf(
+        "官方mv", "official mv", "official music video", "music video",
+        "官方版", "完整版", "原版", "mv", "4k", "1080p",
+    )
+
+    private fun normalizeMvText(raw: String): String =
+        raw.replace(Regex("<[^>]+>"), " ")
+            .lowercase(java.util.Locale.ROOT)
+            .replace(Regex("""[（(\[【《][^）)\]】》]*[）)\]】》]"""), " ")
+            .replace(Regex("""[^\p{L}\p{Nd}\s]"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+
+    private fun scoreMvCandidate(
+        song: Song,
+        candTitleRaw: String,
+        candArtistRaw: String,
+        candDurationMs: Long,
+        isBilibili: Boolean,
+    ): Int? {
+        val candTitlePlain = candTitleRaw.replace(Regex("<[^>]+>"), " ")
+        val wantTitle = normalizeMvText(song.title)
+        val candTitle = normalizeMvText(candTitlePlain)
+        if (wantTitle.isBlank() || candTitle.isBlank()) return null
+
+        val rawLower = candTitlePlain.lowercase(java.util.Locale.ROOT)
+        val wantLower = song.title.lowercase(java.util.Locale.ROOT)
+        val candFullLower = "$rawLower ${candArtistRaw.lowercase(java.util.Locale.ROOT)}"
+
+        // Title match gate: candidate must contain the core song title
+        var score = when {
+            candTitle == wantTitle -> 60
+            candTitle.contains(wantTitle) -> 45
+            rawLower.contains(wantTitle) -> 38
+            wantTitle.length >= 4 && wantTitle.contains(candTitle) && candTitle.length >= 2 -> 25
+            else -> return null
+        }
+
+        // Artist match gate: on Bilibili the singer is usually in the video title, not the UP author
+        val wantArtists = song.artist.split(Regex("""\s*(?:,|/|、|&|\+|×|\bx\b|\bfeat\.?\b|\bft\.?\b)\s*""", RegexOption.IGNORE_CASE))
+            .map(::normalizeMvText)
+            .filter { it.isNotBlank() }
+        val candArtistNorm = normalizeMvText(candArtistRaw)
+        if (wantArtists.isNotEmpty()) {
+            val matched = wantArtists.any { a ->
+                candArtistNorm.contains(a) || a.contains(candArtistNorm).and(candArtistNorm.length >= 2) ||
+                    (isBilibili && (candTitle.contains(a) || candFullLower.contains(a)))
+            }
+            if (!matched) return null
+            score += 35
+        }
+
+        // Penalize non-MV junk unless the song itself explicitly asks for it
+        for (noise in MV_NOISE_WORDS) {
+            if (candFullLower.contains(noise) && !wantLower.contains(noise)) {
+                score -= 38
+            }
+        }
+
+        // Reward official MV markers
+        if (MV_OFFICIAL_WORDS.any { candFullLower.contains(it) }) {
+            score += 18
+        }
+
+        // Duration verification: reject clips (< 45s) and long compilations (> 2.5x or > 12 min)
+        val wantDurMs = parseBiliDurationMs(song.durationText.orEmpty())
+        if (candDurationMs > 0L) {
+            if (candDurationMs < 45_000L) return null
+            if (wantDurMs > 0L) {
+                val ratio = candDurationMs.toDouble() / wantDurMs.toDouble()
+                val diffMs = kotlin.math.abs(candDurationMs - wantDurMs)
+                when {
+                    diffMs <= 15_000L -> score += 25
+                    diffMs <= 45_000L -> score += 12
+                    ratio in 0.65..1.85 -> score += 0
+                    ratio > 2.4 || candDurationMs > 12 * 60_000L -> return null
+                    else -> score -= 25
+                }
+            } else if (candDurationMs > 12 * 60_000L) {
+                return null
+            }
+        }
+
+        return score.takeIf { it >= 55 }
+    }
+
     private suspend fun resolveNeteaseMv(
         song: Song,
         keyword: String,
@@ -458,7 +550,7 @@ object MusicVideoEngine {
         if (mvId <= 0L) {
             val encoded = java.net.URLEncoder.encode(keyword, "UTF-8")
             val searchReq = okhttp3.Request.Builder()
-                .url("https://music.163.com/api/search/get?type=1004&s=$encoded&limit=3")
+                .url("https://music.163.com/api/search/get?type=1004&s=$encoded&limit=8")
                 .header("Referer", "https://music.163.com/")
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                 .build()
@@ -468,8 +560,22 @@ object MusicVideoEngine {
             }
             val mvs = org.json.JSONObject(searchBody).optJSONObject("result")?.optJSONArray("mvs")
                 ?: return@runCatching null
-            if (mvs.length() == 0) return@runCatching null
-            mvId = mvs.optJSONObject(0)?.optLong("id", 0L) ?: 0L
+            var bestId = 0L
+            var bestScore = Int.MIN_VALUE
+            for (i in 0 until minOf(mvs.length(), 8)) {
+                val obj = mvs.optJSONObject(i) ?: continue
+                val id = obj.optLong("id", 0L)
+                if (id <= 0L) continue
+                val name = obj.optString("name")
+                val artistName = obj.optString("artistName")
+                val durMs = obj.optLong("duration", 0L)
+                val s = scoreMvCandidate(song, name, artistName, durMs, isBilibili = false) ?: continue
+                if (s > bestScore) {
+                    bestScore = s
+                    bestId = id
+                }
+            }
+            mvId = bestId
         }
         if (mvId <= 0L) return@runCatching null
 
@@ -506,6 +612,15 @@ object MusicVideoEngine {
         )
     }.getOrNull()
 
+    private fun parseBiliDurationMs(raw: String): Long {
+        val parts = raw.trim().split(':').mapNotNull { it.toLongOrNull() }
+        return when (parts.size) {
+            2 -> (parts[0] * 60L + parts[1]) * 1000L
+            3 -> (parts[0] * 3600L + parts[1] * 60L + parts[2]) * 1000L
+            else -> 0L
+        }
+    }
+
     private suspend fun resolveBilibiliMv(song: Song, keyword: String): InnerTubeXResolver.VideoStream? = runCatching {
         val cookieHeader = com.music.nightingale.data.neri.BiliCookieStore.effectiveCookieHeader()
             .ifBlank { "buvid3=${java.util.UUID.randomUUID()}infoc" }
@@ -525,12 +640,21 @@ object MusicVideoEngine {
 
         if (bvid.isBlank()) {
             val biliHits = kotlinx.coroutines.withTimeoutOrNull(2_800L) {
-                com.music.nightingale.data.neri.BiliClient.searchMusic("$keyword MV", limit = 4)
+                com.music.nightingale.data.neri.BiliClient.searchMusic("$keyword MV", limit = 8)
             }.orEmpty()
-            val firstHit = biliHits.firstOrNull()
-            if (firstHit != null) {
-                bvid = firstHit.bvid
-                cid = firstHit.cid
+            val bestHit = biliHits.mapNotNull { hit ->
+                val s = scoreMvCandidate(
+                    song = song,
+                    candTitleRaw = hit.title,
+                    candArtistRaw = hit.artist,
+                    candDurationMs = hit.durationSec * 1000L,
+                    isBilibili = true,
+                ) ?: return@mapNotNull null
+                s to hit
+            }.maxByOrNull { it.first }?.second
+            if (bestHit != null) {
+                bvid = bestHit.bvid
+                cid = bestHit.cid
             } else {
                 val encoded = java.net.URLEncoder.encode("$keyword MV", "UTF-8")
                 val searchReq = okhttp3.Request.Builder()
@@ -545,8 +669,22 @@ object MusicVideoEngine {
                 }
                 val results = org.json.JSONObject(searchBody)
                     .optJSONObject("data")?.optJSONArray("result") ?: return@runCatching null
-                if (results.length() == 0) return@runCatching null
-                bvid = results.optJSONObject(0)?.optString("bvid").orEmpty()
+                var bestBvid = ""
+                var bestScore = Int.MIN_VALUE
+                for (i in 0 until minOf(results.length(), 10)) {
+                    val item = results.optJSONObject(i) ?: continue
+                    val candBvid = item.optString("bvid")
+                    if (candBvid.isBlank()) continue
+                    val candTitle = item.optString("title")
+                    val candAuthor = item.optString("author")
+                    val candDurMs = parseBiliDurationMs(item.optString("duration"))
+                    val s = scoreMvCandidate(song, candTitle, candAuthor, candDurMs, isBilibili = true) ?: continue
+                    if (s > bestScore) {
+                        bestScore = s
+                        bestBvid = candBvid
+                    }
+                }
+                bvid = bestBvid
             }
         }
         if (bvid.isBlank()) return@runCatching null

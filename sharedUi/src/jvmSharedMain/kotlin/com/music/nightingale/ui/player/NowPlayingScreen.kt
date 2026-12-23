@@ -2511,17 +2511,16 @@ fun NowPlayingScreen(
                                     }
                                 }
                             }
-                            if (!videoMode) {
+                            if (!videoMode && !panelOpen) {
                                 NowPlayingSpectrumOverlay(
                                     isPlaying = isPlaying,
                                     modifier = Modifier
                                         .align(Alignment.BottomCenter)
                                         .fillMaxWidth()
-                                        .height(30.dp)
+                                        .height(26.dp)
                                         .graphicsLayer {
-                                            shape = landscapeArtShape()
-                                            clip = true
-                                            alpha = if (panelOpen) 0f else dockFade()
+                                            translationY = 24.dp.toPx()
+                                            alpha = dockFade()
                                         },
                                 )
                             }
@@ -4046,18 +4045,16 @@ fun NowPlayingScreen(
                             // fade away with Spotify's lower control deck rather than
                             // following the compact credits to the bottom edge.
                             WhileShown({ !collapsePastHalf }) {
-                                if (!videoMode) {
+                                if (!videoMode && !lyricsOpen && !queueOpen) {
                                     NowPlayingSpectrumOverlay(
                                         isPlaying = isPlaying,
                                         modifier = Modifier
                                             .align(Alignment.BottomCenter)
                                             .fillMaxWidth()
-                                            .height(30.dp)
+                                            .height(26.dp)
                                             .graphicsLayer {
-                                                shape = dockFrame.cornerShape(sleeveCorner())
-                                                clip = true
-                                                alpha = (1f - p() * 2f).coerceIn(0f, 1f) * spotifyChromeAlpha * (1f - bannerShown() * 0.35f)
-                                                translationY = BANNER_FOOT_DROP.toPx() * if (spotifyCanvasPresentation) {
+                                                alpha = (1f - p() * 4f).coerceIn(0f, 1f) * spotifyChromeAlpha * (1f - bannerShown() * 0.4f)
+                                                translationY = 24.dp.toPx() + BANNER_FOOT_DROP.toPx() * if (spotifyCanvasPresentation) {
                                                     1f - p()
                                                 } else {
                                                     bannerShown()
@@ -4784,13 +4781,17 @@ private suspend fun AwaitPointerEventScope.dragQueueIn(
 }
 
 /**
- * Refined Apple Music-style monochrome 32-band real-time FFT spectrum drawn along
- * the bottom edge of the Now Playing album cover.
+ * Seamless ambient-blended 32-band real-time FFT spectrum drawn gently below
+ * the Now Playing album cover (never shown on the lyrics or queue pages).
+ *
+ * Uses horizontal cosine edge feathering, soft radial glow, center-aligned
+ * translucent luminous bars, and smooth gravity-decay peak caps so it melts
+ * naturally into the surrounding blurred artwork backdrop with no hard box.
  *
  * Kept strictly as an isolated leaf composable that reads the spectrum [State]
  * inside [androidx.compose.foundation.Canvas], so 30 Hz audio ticks invalidate
- * only this tiny clipped draw layer with zero parent recompositions and zero CPU
- * work when paused, hidden, or under Reduce Animation.
+ * only this tiny draw layer with zero parent recompositions and zero CPU work
+ * when paused, hidden, on lyrics/queue, or under Reduce Animation.
  */
 @Composable
 private fun NowPlayingSpectrumOverlay(
@@ -4803,50 +4804,80 @@ private fun NowPlayingSpectrumOverlay(
     if (!showSpectrum || reduceAnimation || !isPlaying || spectrumFlow == null) return
 
     val bandsState = spectrumFlow.collectAsStateWithLifecycle()
+    val peaks = remember { FloatArray(32) }
     androidx.compose.foundation.Canvas(
-        modifier = modifier.clipToBounds(),
+        modifier = modifier,
     ) {
         val bands = bandsState.value
         val count = bands.size.coerceAtLeast(1)
-        drawRect(
-            brush = androidx.compose.ui.graphics.Brush.verticalGradient(
-                colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.28f)),
-                startY = 0f,
-                endY = size.height,
-            ),
-        )
-        val horizPad = 12.dp.toPx()
-        val bottomPad = 4.dp.toPx()
+        val horizPad = 14.dp.toPx()
         val usableW = (size.width - horizPad * 2f).coerceAtLeast(1f)
-        val maxBarH = (size.height - bottomPad - 3.dp.toPx()).coerceAtLeast(2f)
-        val gap = (usableW / count) * 0.36f
-        val barW = ((usableW - gap * (count - 1)) / count).coerceAtLeast(1.8f)
+        val centerY = size.height * 0.56f
+        val maxHalfH = (size.height * 0.42f).coerceAtLeast(2f)
+        val gap = (usableW / count) * 0.40f
+        val barW = ((usableW - gap * (count - 1)) / count).coerceIn(1.6f, 4.2f)
+        val totalW = count * barW + (count - 1) * gap
+        val startX = (size.width - totalW) * 0.5f
         val radius = androidx.compose.ui.geometry.CornerRadius(barW / 2f, barW / 2f)
-        val activeBrush = androidx.compose.ui.graphics.Brush.verticalGradient(
-            colors = listOf(Color.White.copy(alpha = 0.78f), Color.White.copy(alpha = 0.24f)),
-            startY = size.height - bottomPad - maxBarH,
-            endY = size.height - bottomPad,
-        )
-        val idleColor = Color.White.copy(alpha = 0.20f)
+
         for (i in 0 until count) {
-            val mag = bands[i].coerceIn(0f, 1f)
-            val barH = (mag * maxBarH).coerceAtLeast(barW)
-            val x = horizPad + i * (barW + gap)
-            val y = size.height - bottomPad - barH
-            if (mag > 0.03f) {
+            val rawMag = bands[i].coerceIn(0f, 1f)
+            // Cosine edge feathering so the spectrum melts softly into the ambient backdrop
+            val u = if (count > 1) i.toFloat() / (count - 1).toFloat() else 0.5f
+            val edgeFade = kotlin.math.sin(u * kotlin.math.PI).toFloat().coerceIn(0.18f, 1f)
+            val shapedMag = (rawMag * (0.55f + 0.45f * edgeFade)).coerceIn(0f, 1f)
+
+            // Smooth peak-hold cap with gentle gravity decay
+            if (i < peaks.size) {
+                peaks[i] = if (shapedMag >= peaks[i]) {
+                    shapedMag
+                } else {
+                    (peaks[i] - 0.024f).coerceAtLeast(shapedMag)
+                }
+            }
+
+            val halfH = (shapedMag * maxHalfH).coerceAtLeast(barW * 0.55f)
+            val barH = halfH * 2f
+            val x = startX + i * (barW + gap)
+            val topY = centerY - halfH
+
+            val baseAlpha = (0.14f + shapedMag * 0.58f) * edgeFade
+            if (shapedMag > 0.06f) {
+                // Soft ambient halo behind active bar
                 drawRoundRect(
-                    brush = activeBrush,
-                    topLeft = Offset(x, y),
-                    size = Size(barW, barH),
-                    cornerRadius = radius,
+                    color = Color.White.copy(alpha = (baseAlpha * 0.24f).coerceAtMost(0.20f)),
+                    topLeft = Offset(x - barW * 0.45f, topY - barW * 0.45f),
+                    size = Size(barW * 1.9f, barH + barW * 0.9f),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(barW, barW),
                 )
-            } else {
-                drawRoundRect(
-                    color = idleColor,
-                    topLeft = Offset(x, y),
-                    size = Size(barW, barH),
-                    cornerRadius = radius,
-                )
+            }
+
+            // Center-symmetric luminous bar with soft vertical fade at tips
+            drawRoundRect(
+                brush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = (baseAlpha * 0.55f).coerceIn(0f, 0.85f)),
+                        Color.White.copy(alpha = (baseAlpha * 0.95f).coerceIn(0f, 0.92f)),
+                        Color.White.copy(alpha = (baseAlpha * 0.35f).coerceIn(0f, 0.70f)),
+                    ),
+                    startY = topY,
+                    endY = topY + barH,
+                ),
+                topLeft = Offset(x, topY),
+                size = Size(barW, barH),
+                cornerRadius = radius,
+            )
+
+            // Delicate floating peak dot above upper crest
+            if (i < peaks.size && peaks[i] > 0.14f) {
+                val peakY = centerY - (peaks[i] * maxHalfH) - barW * 0.85f
+                if (peakY >= 0f) {
+                    drawCircle(
+                        color = Color.White.copy(alpha = (0.42f * edgeFade * peaks[i]).coerceIn(0f, 0.55f)),
+                        radius = barW * 0.42f,
+                        center = Offset(x + barW * 0.5f, peakY),
+                    )
+                }
             }
         }
     }

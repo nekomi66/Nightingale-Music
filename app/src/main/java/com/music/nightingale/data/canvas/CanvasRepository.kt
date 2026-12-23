@@ -92,11 +92,23 @@ object CanvasRepository {
         val key = cacheKey("song|${song.videoId}", spotifyFirst, spotifyDisabled)
 
         return resolve(key, album != null) {
-            firstHit(
-                { NeteaseCanvas.search(song, title, artist) },
-                { AppleMusicCanvas.search(title, artist, album) },
-                { if (AppSettings.disableSpotifyCanvas.value) null else SpotifyCanvas.search(title, artist, album) },
-            ) { it.matches(title, artist, album) }
+            if (spotifyFirst) {
+                firstHit(
+                    { if (spotifyDisabled) null else SpotifyCanvas.search(title, artist, album) },
+                    { AppleMusicCanvas.search(title, artist, album) },
+                    { NeteaseCanvas.search(song, title, artist) },
+                    { TidalCanvas.search(title, artist, album) },
+                    { CommunityCanvas.search(title, artist, album) },
+                ) { it.matches(title, artist, album) }
+            } else {
+                firstHit(
+                    { AppleMusicCanvas.search(title, artist, album) },
+                    { NeteaseCanvas.search(song, title, artist) },
+                    { TidalCanvas.search(title, artist, album) },
+                    { CommunityCanvas.search(title, artist, album) },
+                    { if (spotifyDisabled) null else SpotifyCanvas.search(title, artist, album) },
+                ) { it.matches(title, artist, album) }
+            }
         }
     }
 

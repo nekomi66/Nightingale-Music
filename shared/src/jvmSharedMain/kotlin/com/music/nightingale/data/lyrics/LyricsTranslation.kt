@@ -341,7 +341,7 @@ object LyricsTranslation {
 
     private fun marker(index: Int): String = "\uE000${index.toString().padStart(4, '0')}\uE001"
 
-    private const val TRANSLATE_UA = "NightingaleMusic/1.20.1"
+    private const val TRANSLATE_UA = "NightingaleMusic/1.22"
     private const val YOUDAO_MOBILE_ENDPOINT = "https://m.youdao.com/translate"
     private val youdaoLiRegex = Regex("""<ul\s+id=["']translateResult["'][^>]*>([\s\S]*?)</ul>""", RegexOption.IGNORE_CASE)
     private val liItemRegex = Regex("""<li[^>]*>([\s\S]*?)</li>""", RegexOption.IGNORE_CASE)

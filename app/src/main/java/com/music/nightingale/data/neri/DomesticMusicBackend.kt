@@ -23,6 +23,7 @@ import com.music.nightingale.data.model.ShelfItem
 import com.music.nightingale.data.model.ShelfLayout
 import com.music.nightingale.data.model.Song
 import com.music.nightingale.data.model.WatchTarget
+import com.music.nightingale.data.model.durationMillis
 import com.music.nightingale.data.sources.BiliSource.Companion.toSong
 import com.music.nightingale.data.sources.NeteaseSource.Companion.toSong
 import com.music.nightingale.data.sources.SourceKind
@@ -448,19 +449,17 @@ class DomesticMusicBackend(
                         ),
                     )
                 }
-                browseId.startsWith("$PREFIX_ARTIST:") -> {
-                    val artistId = browseId.removePrefix("$PREFIX_ARTIST:").toLongOrNull() ?: 0L
-                    val info = withTimeoutOrNull(6_000L) { NeteaseClient.getArtistDetail(artistId) }
-                    val songs = info?.topSongs?.map { it.toSong(cfgId) }.orEmpty()
+                browseId.startsWith("$PREFIX_ARTIST:") || browseId.startsWith("$PREFIX_ARTIST_NAME:") -> {
+                    val page = artistPage(browseId)
                     YtMusicRepository.SongPage(
-                        songs = songs,
+                        songs = page.songs,
                         continuation = null,
                         header = InnertubeParser.BrowseHeader(
-                            title = info?.name ?: "歌手热门",
-                            subtitle = "热门单曲 · ${songs.size} 首",
-                            thumbnailUrl = info?.coverUrl,
+                            title = page.name ?: "歌手热门",
+                            subtitle = "全部歌曲 · ${page.songs.size} 首",
+                            thumbnailUrl = page.thumbnailUrl ?: page.songs.firstOrNull()?.thumbnailUrl,
                         ),
-                        description = info?.description?.takeIf { it.isNotBlank() },
+                        description = page.description,
                     )
                 }
                 browseId.startsWith("$PREFIX_KUGOU_PLAYLIST:") -> {
@@ -545,19 +544,53 @@ class DomesticMusicBackend(
 
     override suspend fun artistPage(browseId: String): ArtistPage = withContext(Dispatchers.IO) {
         val cfgId = neteaseConfigId()
-        val artistId = browseId.removePrefix("$PREFIX_ARTIST:").toLongOrNull()
+        var artistId: Long? = when {
+            browseId.startsWith("$PREFIX_ARTIST:") -> browseId.removePrefix("$PREFIX_ARTIST:").toLongOrNull()
+            browseId.all(Char::isDigit) -> browseId.toLongOrNull()
+            else -> null
+        }
+        val queryName = when {
+            browseId.startsWith("$PREFIX_ARTIST_NAME:") -> browseId.removePrefix("$PREFIX_ARTIST_NAME:").trim()
+            artistId == null -> browseId.trim()
+            else -> ""
+        }
+        if (artistId == null && queryName.isNotBlank()) {
+            val foundId = findArtistPageId(queryName)
+            artistId = foundId?.removePrefix("$PREFIX_ARTIST:")?.toLongOrNull()
+        }
         val info = if (artistId != null) {
             withTimeoutOrNull(7_000L) { NeteaseClient.getArtistDetail(artistId) }
         } else {
             null
         }
-        val songs = info?.topSongs?.map { it.toSong(cfgId) }.orEmpty()
+        val resolvedName = info?.name?.takeIf { it.isNotBlank() } ?: queryName.takeIf { it.isNotBlank() }
+        var songs = info?.topSongs?.map { it.toSong(cfgId) }.orEmpty()
+
+        // Fallback: if NetEase artist detail returned empty or artist is from KuGou/Soda/Bilibili,
+        // search across NetEase & unified domestic sources filtered to this artist's songs.
+        if (songs.isEmpty() && !resolvedName.isNullOrBlank()) {
+            val neHits = withTimeoutOrNull(6_000L) {
+                NeteaseClient.searchSongs(resolvedName, limit = 40)
+            }.orEmpty().map { it.toSong(cfgId) }
+            val filteredNe = neHits.filter { it.artist.contains(resolvedName, ignoreCase = true) }
+            songs = filteredNe.ifEmpty {
+                val unified = withTimeoutOrNull(7_000L) {
+                    MultiSourceFeedRepository.searchUnified(appContext, resolvedName)
+                }.orEmpty().filterIsInstance<SearchResult.Track>().map { it.song }
+                unified.filter { it.artist.contains(resolvedName, ignoreCase = true) }
+                    .ifEmpty { unified.take(30) }
+            }
+        }
+
+        val resolvedCover = info?.coverUrl?.takeIf { it.isNotBlank() }
+            ?: songs.firstOrNull()?.thumbnailUrl
+
         ArtistPage(
             songs = songs,
             moreSongsBrowseId = null,
             sections = emptyList(),
-            thumbnailUrl = info?.coverUrl,
-            name = info?.name,
+            thumbnailUrl = resolvedCover,
+            name = resolvedName,
             description = info?.description?.takeIf { it.isNotBlank() },
             radio = songs.firstOrNull()?.let { first ->
                 WatchTarget(playlistId = "$PREFIX_RADIO:heartbeat", videoId = first.videoId)
@@ -568,9 +601,146 @@ class DomesticMusicBackend(
         )
     }
 
+    /**
+     * Loads rich domestic metadata for [SongInfoDialog] (album, release date, company/label,
+     * source platform, duration, Bilibili views/likes/comments, and track credits).
+     */
+    suspend fun loadSongInfo(song: Song): com.music.nightingale.data.SongInfo = withContext(Dispatchers.IO) {
+        val parsed = SourceRegistry.parseTrackKey(song.videoId)
+        val kind = parsed?.let { SourceRegistry.config(it.first)?.kind }
+        val sourceLabel = when {
+            song.localUri != null || song.localPath != null -> "本地音乐"
+            kind == SourceKind.NETEASE -> "网易云音乐"
+            kind == SourceKind.KUGOU_CONCEPT -> "酷狗音乐概念版"
+            kind == SourceKind.QISHUI -> "汽水音乐"
+            kind == SourceKind.BILIBILI -> "Bilibili 音乐"
+            kind == SourceKind.SUBSONIC -> "Navidrome / OpenSubsonic"
+            else -> "多源曲库"
+        }
+
+        val credits = mutableListOf<com.music.nightingale.data.SongCredit>()
+        credits += com.music.nightingale.data.SongCredit("音源平台", listOf(sourceLabel))
+        if (song.artist.isNotBlank()) {
+            credits += com.music.nightingale.data.SongCredit("艺人", listOf(song.artist))
+        }
+        val durMs = song.durationMillis()
+        if (durMs > 0L) {
+            val totalSec = durMs / 1000L
+            credits += com.music.nightingale.data.SongCredit(
+                "时长",
+                listOf("%d:%02d".format(totalSec / 60L, totalSec % 60L)),
+            )
+        }
+
+        var album = song.albumName?.takeIf { it.isNotBlank() }
+        var releaseDate: String? = null
+        var views: String? = null
+        var likes: String? = null
+        var comments: String? = null
+
+        if (kind == SourceKind.BILIBILI && parsed != null) {
+            val bvid = parsed.second.substringBefore('#')
+            if (bvid.isNotBlank()) {
+                runCatching {
+                    val req = okhttp3.Request.Builder()
+                        .url("https://api.bilibili.com/x/web-interface/view?bvid=$bvid")
+                        .header("Referer", "https://www.bilibili.com/")
+                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                        .build()
+                    com.music.nightingale.data.Http.apiClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val data = org.json.JSONObject(resp.body.string()).optJSONObject("data")
+                            if (data != null) {
+                                val pubSec = data.optLong("pubdate", 0L)
+                                if (pubSec > 0L) {
+                                    releaseDate = java.time.Instant.ofEpochSecond(pubSec)
+                                        .atZone(java.time.ZoneId.of("Asia/Shanghai"))
+                                        .toLocalDate().toString()
+                                }
+                                val stat = data.optJSONObject("stat")
+                                stat?.optLong("view", -1L)?.takeIf { it >= 0L }?.let { views = it.toString() }
+                                stat?.optLong("like", -1L)?.takeIf { it >= 0L }?.let {
+                                    likes = com.music.nightingale.data.compactCount(it.toString())
+                                }
+                                stat?.optLong("reply", -1L)?.takeIf { it >= 0L }?.let {
+                                    comments = com.music.nightingale.data.compactCount(it.toString())
+                                }
+                                val tname = data.optString("tname").trim()
+                                if (tname.isNotBlank()) {
+                                    credits += com.music.nightingale.data.SongCredit("视频分区", listOf(tname))
+                                }
+                                credits += com.music.nightingale.data.SongCredit("BV 号", listOf(bvid))
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            val neId = if (kind == SourceKind.NETEASE) {
+                parsed?.second?.toLongOrNull()
+            } else {
+                withTimeoutOrNull(3_000L) {
+                    NeteaseClient.searchSongs("${song.title} ${song.artist}".trim(), limit = 3)
+                }.orEmpty().firstOrNull {
+                    it.title.equals(song.title, ignoreCase = true) ||
+                        it.title.contains(song.title, ignoreCase = true)
+                }?.id
+            }
+            if (neId != null) {
+                runCatching {
+                    val req = okhttp3.Request.Builder()
+                        .url("https://music.163.com/api/song/detail/?ids=[$neId]")
+                        .header("Referer", "https://music.163.com/")
+                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                        .build()
+                    com.music.nightingale.data.Http.apiClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val songObj = org.json.JSONObject(resp.body.string())
+                                .optJSONArray("songs")?.optJSONObject(0)
+                            val albumObj = songObj?.optJSONObject("album")
+                            if (albumObj != null) {
+                                if (album.isNullOrBlank()) {
+                                    album = albumObj.optString("name").takeIf { it.isNotBlank() }
+                                }
+                                val pubMs = albumObj.optLong("publishTime", 0L)
+                                if (pubMs > 0L) {
+                                    releaseDate = java.time.Instant.ofEpochMilli(pubMs)
+                                        .atZone(java.time.ZoneId.of("Asia/Shanghai"))
+                                        .toLocalDate().toString()
+                                }
+                                val company = albumObj.optString("company").trim()
+                                if (company.isNotBlank()) {
+                                    credits += com.music.nightingale.data.SongCredit("发行公司", listOf(company))
+                                }
+                            }
+                            val trackNo = songObj?.optInt("no", 0) ?: 0
+                            if (trackNo > 0) {
+                                credits += com.music.nightingale.data.SongCredit("专辑曲目号", listOf("#$trackNo"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (song.videoId.isNotBlank()) {
+            credits += com.music.nightingale.data.SongCredit("曲目 ID", listOf(song.videoId))
+        }
+
+        com.music.nightingale.data.SongInfo(
+            album = album,
+            releaseDate = releaseDate,
+            views = views,
+            likes = likes,
+            comments = comments,
+            credits = credits,
+        )
+    }
+
     override suspend fun watchQueue(target: WatchTarget): List<Song> = withContext(Dispatchers.IO) {
         val pid = target.playlistId
         if (pid.startsWith("$PREFIX_ARTIST:") ||
+            pid.startsWith("$PREFIX_ARTIST_NAME:") ||
             pid.startsWith("$PREFIX_PLAYLIST:") ||
             pid.startsWith("$PREFIX_KUGOU_PLAYLIST:") ||
             pid.startsWith("$PREFIX_SODA_PLAYLIST:") ||
@@ -889,5 +1059,6 @@ class DomesticMusicBackend(
         const val PREFIX_RADIO = "cn_radio"
         const val PREFIX_MOOD = "cn_mood"
         const val PREFIX_ARTIST = "cn_artist"
+        const val PREFIX_ARTIST_NAME = "cn_artist_name"
     }
 }

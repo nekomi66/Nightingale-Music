@@ -109,6 +109,20 @@ private val UPSTREAM_CREDITS = listOf(
         contribution = "参考酷狗音乐概念版签名协议、多品质音流解析、逐字 KRC 歌词、二维码与网页登录，以及每日听歌上报 / 广告 VIP 领取机制。",
     ),
     UpstreamCredit(
+        name = "JamesDSP",
+        repo = "https://github.com/james34602/JamesDSPManager",
+        license = "GPL-3.0",
+        role = "专业智能音效台声学参考",
+        contribution = "参考其双耳交叉馈送、动态低频强化、立体声场展开与电子管谐波染色设计理念，用于构建夜莺音乐的至尊全景声、5.1 虚拟环绕与 Hi-Fi 胆机模式（纯 Kotlin 零 GC 浮点实现）。",
+    ),
+    UpstreamCredit(
+        name = "Airwindows · BS2B · Freeverb",
+        repo = "https://github.com/airwindows/airwindows",
+        license = "MIT / Public Domain",
+        role = "母带泛音激励与双耳环绕模型",
+        contribution = "参考 Airwindows (MIT) 泛音激励与空气感高频处理、BS2B (MIT) Bauer 双耳头影交叉馈送模型，以及 Freeverb (Public Domain) 早期反射声场拓扑，实现至臻母带增强与智能自适应声学控制。",
+    ),
+    UpstreamCredit(
         name = "mygo-music-qishui · MeloX-Android",
         repo = "https://github.com/DaviRain-Su/mygo-music-qishui",
         license = "开源协议参考",

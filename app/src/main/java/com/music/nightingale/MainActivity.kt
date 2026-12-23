@@ -1249,16 +1249,17 @@ private fun NightingaleApp(
         lyricsSourceOrder, prioritizeSyllableSync,
     ) {
         player.song?.let {
+            val catalogDur = it.durationMillis()
+            val resolvedDurationMs = when {
+                catalogDur > 0L && player.durationMs > 0L && kotlin.math.abs(player.durationMs - catalogDur) > 15_000L -> catalogDur
+                player.durationMs > 0L -> player.durationMs
+                else -> catalogDur
+            }
             viewModel.loadLyrics(
                 it.videoId,
                 it.title,
                 it.artist,
-                // The player's own length, and the catalogue's where it has
-                // none yet. Paused, ExoPlayer never finishes preparing the
-                // track it was skipped to, so it reports no duration at all —
-                // and a lookup that waits for one waits for ever, which left
-                // the lyrics of a paused track loading until it was played.
-                player.durationMs.takeIf { ms -> ms > 0L } ?: it.durationMillis(),
+                resolvedDurationMs,
                 it.albumName,
                 it.localUri,
             )
@@ -2851,33 +2852,23 @@ private fun NightingaleApp(
             // picture, and the page fills its own in once loaded.
             onOpenArtist = { id, name ->
                 dismissPlayer()
-                if (id != null) {
+                val targetId = id?.takeIf { it.isNotBlank() }
+                    ?: name.trim().takeIf { it.isNotBlank() }
+                        ?.let { "${com.music.nightingale.data.neri.DomesticMusicBackend.PREFIX_ARTIST_NAME}:$it" }
+                if (targetId != null) {
                     viewModel.openDetail(
-                        id,
+                        targetId,
                         name,
                         context.getString(R.string.artist),
                         null,
                         BrowseType.ARTIST,
                     )
                 } else {
-                    scope.launch {
-                        val found = YtMusicRepository.findArtistPageId(name).getOrNull()
-                        if (found != null) {
-                            viewModel.openDetail(
-                                found,
-                                name,
-                                context.getString(R.string.artist),
-                                null,
-                                BrowseType.ARTIST,
-                            )
-                        } else {
-                            Toast.makeText(
-                                context,
-                                context.getString(R.string.couldnt_find, name),
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        }
-                    }
+                    Toast.makeText(
+                        context,
+                        context.getString(R.string.couldnt_find, name),
+                        Toast.LENGTH_SHORT,
+                    ).show()
                 }
             },
             onOpenPlaybackSource = openSource@{

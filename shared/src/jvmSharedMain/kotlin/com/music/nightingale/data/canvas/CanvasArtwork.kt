@@ -49,20 +49,48 @@ data class CanvasArtwork(
      * for most of a session.
      */
     fun matches(wantTitle: String, wantArtist: String, wantAlbum: String?): Boolean {
-        val titleOk = title == null || wantTitle.isBlank() ||
-            title.normalizeForMatch() == wantTitle.normalizeForMatch()
+        val wantTitleBase = wantTitle.stripEditionSuffix().normalizeForMatch()
+        val hitTitleBase = title?.stripEditionSuffix()?.normalizeForMatch().orEmpty()
+        val titleOk = title == null || wantTitleBase.isBlank() ||
+            hitTitleBase == wantTitleBase ||
+            (wantTitleBase.length >= 2 && hitTitleBase.length >= 2 &&
+                (hitTitleBase.contains(wantTitleBase) || wantTitleBase.contains(hitTitleBase)))
 
         val titleArtists = splitArtists(wantArtist)
         val ourArtists = splitArtists(artist.orEmpty())
         val artistOk = artist == null || wantArtist.isBlank() ||
             (titleArtists.isNotEmpty() && ourArtists.isNotEmpty() &&
-                titleArtists.all { want -> ourArtists.any { it == want } })
+                titleArtists.any { want ->
+                    ourArtists.any { got ->
+                        got == want ||
+                            (want.length >= 2 && got.length >= 2 && (got.contains(want) || want.contains(got)))
+                    }
+                })
 
-        val albumOk = album.isNullOrBlank() || wantAlbum.isNullOrBlank() ||
-            album.normalizeForMatch() == wantAlbum.normalizeForMatch()
+        val wantAlbumBase = wantAlbum?.stripEditionSuffix()?.normalizeForMatch().orEmpty()
+        val hitAlbumBase = album?.stripEditionSuffix()?.normalizeForMatch().orEmpty()
+        val albumOk = hitAlbumBase.isBlank() || wantAlbumBase.isBlank() ||
+            hitAlbumBase == wantAlbumBase ||
+            (wantAlbumBase.length >= 2 && hitAlbumBase.length >= 2 &&
+                (hitAlbumBase.contains(wantAlbumBase) || wantAlbumBase.contains(hitAlbumBase)))
 
         return titleOk && artistOk && albumOk
     }
+}
+
+private val EDITION_SUFFIX = Regex(
+    """\s*(?:-\s*(?:single|ep)|[（(\[【][^）)\]】]*(?:feat\.?|ft\.?|deluxe|remaster|edition|version|explicit|clean|bonus)[^）)\]】]*[）)\]】])\s*$""",
+    RegexOption.IGNORE_CASE,
+)
+
+fun String.stripEditionSuffix(): String {
+    var s = trim()
+    repeat(2) {
+        val next = s.replace(EDITION_SUFFIX, "").trim()
+        if (next == s) return s
+        s = next
+    }
+    return s
 }
 
 /**
