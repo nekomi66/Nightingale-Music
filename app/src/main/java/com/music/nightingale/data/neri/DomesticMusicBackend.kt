@@ -403,8 +403,8 @@ class DomesticMusicBackend(
             when {
                 browseId.startsWith("$PREFIX_PLAYLIST:") -> {
                     val plId = browseId.removePrefix("$PREFIX_PLAYLIST:").toLongOrNull() ?: 3778678L
-                    val songs = withTimeoutOrNull(8_000L) {
-                        NeteaseClient.getPlaylistTracks(plId, limit = 80).map { it.toSong(cfgId) }
+                    val songs = withTimeoutOrNull(30_000L) {
+                        NeteaseClient.getPlaylistTracks(plId, limit = 2000).map { it.toSong(cfgId) }
                     }.orEmpty()
                     YtMusicRepository.SongPage(
                         songs = songs,
@@ -465,8 +465,8 @@ class DomesticMusicBackend(
                 browseId.startsWith("$PREFIX_KUGOU_PLAYLIST:") -> {
                     val gcid = browseId.removePrefix("$PREFIX_KUGOU_PLAYLIST:")
                     val kCfg = kugouConfigId()
-                    val songs = withTimeoutOrNull(8_000L) {
-                        com.music.nightingale.data.domestic.KugouConceptClient.getUserPlaylistTracks(gcid, 80)
+                    val songs = withTimeoutOrNull(30_000L) {
+                        com.music.nightingale.data.domestic.KugouConceptClient.getUserPlaylistTracks(gcid, 2000)
                             .map { with(com.music.nightingale.data.sources.KugouConceptSource.Companion) { it.toSong(kCfg) } }
                     }.orEmpty()
                     YtMusicRepository.SongPage(
@@ -482,8 +482,8 @@ class DomesticMusicBackend(
                 browseId.startsWith("$PREFIX_SODA_PLAYLIST:") -> {
                     val playlistId = browseId.removePrefix("$PREFIX_SODA_PLAYLIST:")
                     val sodaCfg = sodaConfigId()
-                    val result = withTimeoutOrNull(9_000L) {
-                        SodaMusicClient.getPlaylistTracks(playlistId, limit = 80)
+                    val result = withTimeoutOrNull(30_000L) {
+                        SodaMusicClient.getAllPlaylistTracks(playlistId, maxTracks = 2000)
                     }
                     val songs = result?.tracks.orEmpty()
                         .map { with(com.music.nightingale.data.sources.SodaMusicSource.Companion) { it.toSong(sodaCfg) } }
@@ -502,8 +502,8 @@ class DomesticMusicBackend(
                 browseId.startsWith("$PREFIX_BILI_FAV:") -> {
                     val mediaId = browseId.removePrefix("$PREFIX_BILI_FAV:").toLongOrNull() ?: 0L
                     val bCfg = biliConfigId()
-                    val songs = withTimeoutOrNull(8_000L) {
-                        BiliClient.getFavFolderTracks(mediaId, 40).map { it.toSong(bCfg) }
+                    val songs = withTimeoutOrNull(30_000L) {
+                        BiliClient.getFavFolderTracks(mediaId, 1000).map { it.toSong(bCfg) }
                     }.orEmpty()
                     YtMusicRepository.SongPage(
                         songs = songs,
@@ -531,8 +531,8 @@ class DomesticMusicBackend(
                     // Fallback: treat numeric id as Netease playlist, else load Heartbeat radio
                     val numericId = browseId.toLongOrNull()
                     val songs = if (numericId != null) {
-                        withTimeoutOrNull(7_000L) {
-                            NeteaseClient.getPlaylistTracks(numericId, 50).map { it.toSong(cfgId) }
+                        withTimeoutOrNull(25_000L) {
+                            NeteaseClient.getPlaylistTracks(numericId, 2000).map { it.toSong(cfgId) }
                         }.orEmpty()
                     } else {
                         loadDomesticRadioSongs("heartbeat")
@@ -803,30 +803,40 @@ class DomesticMusicBackend(
     private suspend fun loadAllLikedSongs(): List<Song> = coroutineScope {
         val nCfg = neteaseConfigId()
         val kCfg = kugouConfigId()
+        val sCfg = sodaConfigId()
         val neteaseLikesDef = async {
             if (!NeteaseCookieStore.isLoggedIn) return@async emptyList()
-            withTimeoutOrNull(7_000L) {
+            withTimeoutOrNull(20_000L) {
                 val uid = NeteaseClient.getAccountUid() ?: return@withTimeoutOrNull emptyList()
                 val likePl = NeteaseClient.getUserPlaylists(uid, limit = 5).firstOrNull()
                     ?: return@withTimeoutOrNull emptyList()
-                NeteaseClient.getPlaylistTracks(likePl.id, limit = 60).map { it.toSong(nCfg) }
+                NeteaseClient.getPlaylistTracks(likePl.id, limit = 500).map { it.toSong(nCfg) }
             }.orEmpty()
         }
         val kugouLikesDef = async {
             if (!com.music.nightingale.data.domestic.KugouConceptStore.isLoggedIn) return@async emptyList()
-            withTimeoutOrNull(7_000L) {
+            withTimeoutOrNull(20_000L) {
                 val likePl = com.music.nightingale.data.domestic.KugouConceptClient.getUserPlaylists()
                     .firstOrNull { it.isLikeList } ?: return@withTimeoutOrNull emptyList()
                 com.music.nightingale.data.domestic.KugouConceptClient.getUserPlaylistTracks(
                     likePl.id.takeIf { it.isNotBlank() } ?: likePl.globalCollectionId,
-                    60,
+                    500,
                 )
                     .map { with(com.music.nightingale.data.sources.KugouConceptSource.Companion) { it.toSong(kCfg) } }
             }.orEmpty()
         }
+        val sodaLikesDef = async {
+            if (!SodaMusicStore.isLoggedIn) return@async emptyList()
+            withTimeoutOrNull(20_000L) {
+                val likePl = SodaMusicClient.getUserPlaylists().playlists.firstOrNull()
+                    ?: return@withTimeoutOrNull emptyList()
+                SodaMusicClient.getAllPlaylistTracks(likePl.id, maxTracks = 500).tracks
+                    .map { with(com.music.nightingale.data.sources.SodaMusicSource.Companion) { it.toSong(sCfg) } }
+            }.orEmpty()
+        }
         val localFavs = BoomingSmartPlaylists.favorites(100)
         val merged = LinkedHashMap<String, Song>()
-        (neteaseLikesDef.await() + kugouLikesDef.await() + localFavs).forEach { s ->
+        (neteaseLikesDef.await() + kugouLikesDef.await() + sodaLikesDef.await() + localFavs).forEach { s ->
             merged.putIfAbsent(s.videoId, s)
         }
         merged.values.toList()
@@ -844,26 +854,26 @@ class DomesticMusicBackend(
         val playlistBundles = coroutineScope {
             val nDef = async {
                 if (!NeteaseCookieStore.isLoggedIn) return@async emptyList()
-                withTimeoutOrNull(7_000L) {
+                withTimeoutOrNull(10_000L) {
                     val uid = NeteaseClient.getAccountUid() ?: return@withTimeoutOrNull emptyList()
-                    NeteaseClient.getUserPlaylists(uid, limit = 50)
+                    NeteaseClient.getUserPlaylists(uid, limit = 100)
                 }.orEmpty()
             }
             val kDef = async {
                 if (!com.music.nightingale.data.domestic.KugouConceptStore.isLoggedIn) return@async emptyList()
-                withTimeoutOrNull(7_000L) {
+                withTimeoutOrNull(10_000L) {
                     com.music.nightingale.data.domestic.KugouConceptClient.getUserPlaylists()
                 }.orEmpty()
             }
             val sDef = async {
                 if (!SodaMusicStore.isLoggedIn) return@async emptyList()
-                withTimeoutOrNull(7_000L) {
+                withTimeoutOrNull(10_000L) {
                     SodaMusicClient.getUserPlaylists().playlists
                 }.orEmpty()
             }
             val bDef = async {
                 if (!BiliCookieStore.isLoggedIn) return@async emptyList()
-                withTimeoutOrNull(7_000L) {
+                withTimeoutOrNull(10_000L) {
                     BiliClient.getUserFavFolders()
                 }.orEmpty()
             }
@@ -877,8 +887,8 @@ class DomesticMusicBackend(
 
         // Load liked songs from logged-in Netease "我喜欢的音乐" + local favorites
         val neteaseLikedSongs = neteasePlaylists.firstOrNull()?.let { likePl ->
-            withTimeoutOrNull(6_000L) {
-                NeteaseClient.getPlaylistTracks(likePl.id, limit = 50).map { it.toSong(nCfg) }
+            withTimeoutOrNull(12_000L) {
+                NeteaseClient.getPlaylistTracks(likePl.id, limit = 200).map { it.toSong(nCfg) }
             }.orEmpty()
         }.orEmpty()
         val localFavs = BoomingSmartPlaylists.favorites(100)

@@ -605,34 +605,46 @@ object BiliClient {
         }
     }
 
-    /** Fetches tracks inside a Bilibili favorite folder (`media_id`). */
-    suspend fun getFavFolderTracks(mediaId: Long, limit: Int = 40): List<BiliTrack> =
+    /** Fetches tracks inside a Bilibili favorite folder (`media_id`) across pages. */
+    suspend fun getFavFolderTracks(mediaId: Long, limit: Int = 1000): List<BiliTrack> =
         withContext(Dispatchers.IO) {
             if (mediaId <= 0L) return@withContext emptyList()
-            val res = getJson("https://api.bilibili.com/x/v3/fav/resource/list?media_id=$mediaId&pn=1&ps=${limit.coerceIn(1, 40)}")
-                ?: return@withContext emptyList()
-            val medias = res.optJSONObject("data")?.optJSONArray("medias") ?: return@withContext emptyList()
-            buildList {
+            val targetLimit = limit.coerceAtLeast(1)
+            val maxPages = ((targetLimit + 19) / 20).coerceIn(1, 50)
+            val collected = ArrayList<BiliTrack>()
+            val seen = HashSet<String>()
+
+            for (pn in 1..maxPages) {
+                if (collected.size >= targetLimit) break
+                val res = getJson("https://api.bilibili.com/x/v3/fav/resource/list?media_id=$mediaId&pn=$pn&ps=20")
+                    ?: break
+                val data = res.optJSONObject("data") ?: break
+                val medias = data.optJSONArray("medias") ?: break
+                if (medias.length() == 0) break
+                var added = 0
                 for (i in 0 until medias.length()) {
                     val obj = medias.optJSONObject(i) ?: continue
                     val bvid = obj.optString("bvid").trim()
                     val title = obj.optString("title").trim()
                     if (bvid.isBlank() || title.isBlank() || title == "已失效视频") continue
+                    if (!seen.add(bvid)) continue
                     val author = obj.optJSONObject("upper")?.optString("name")?.ifBlank { "Bilibili UP" } ?: "Bilibili UP"
                     val cover = normalizeCover(obj.optString("cover"))
                     val dur = obj.optInt("duration", 0)
-                    add(
-                        BiliTrack(
-                            bvid = bvid,
-                            cid = 0L,
-                            title = title,
-                            artist = author,
-                            durationSec = dur,
-                            coverUrl = cover,
-                        ),
+                    collected += BiliTrack(
+                        bvid = bvid,
+                        cid = 0L,
+                        title = title,
+                        artist = author,
+                        durationSec = dur,
+                        coverUrl = cover,
                     )
+                    added++
+                    if (collected.size >= targetLimit) break
                 }
+                if (added == 0 || !data.optBoolean("has_more", false)) break
             }
+            collected
         }
 
     private fun getJson(url: String): JSONObject? = runCatching {

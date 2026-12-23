@@ -700,6 +700,17 @@
     <string name="prioritize_syllable_lyrics_subtitle">Keep searching past a line-synced match for word-by-word lyrics</string>
     <string name="quality_hourly">%1$s · %2$s</string>
     <string name="quality_per_track">%1$s · %2$s per track</string>
+    <string name="audio_quality_low_detail">Data saver (~64 kbps)</string>
+    <string name="audio_quality_low_hourly">~29 MB/hr</string>
+    <string name="audio_quality_medium_detail">Standard clear (~128–192 kbps)</string>
+    <string name="audio_quality_medium_hourly">~77 MB/hr</string>
+    <string name="audio_quality_high_detail">High quality (up to 320 kbps)</string>
+    <string name="audio_quality_high_hourly">~144 MB/hr</string>
+    <string name="audio_quality_lossless_detail">FLAC / Hi-Res lossless where available</string>
+    <string name="audio_quality_lossless_hourly">~300+ MB/hr</string>
+    <string name="download_quality_standard_detail">Standard (~128 kbps), saves storage space</string>
+    <string name="download_quality_high_detail">High quality (up to 320 kbps), high-bitrate first</string>
+    <string name="download_quality_lossless_detail">Prefer lossless FLAC / Hi-Res master audio</string>
     <string name="queued">Queued</string>
     <string name="remove">Remove</string>
     <string name="remove_from_liked">Remove from Liked Music</string>

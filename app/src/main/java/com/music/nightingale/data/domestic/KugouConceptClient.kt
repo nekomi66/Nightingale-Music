@@ -745,7 +745,7 @@ object KugouConceptClient {
                 "userid" to creds.userid,
                 "token" to creds.token,
             ),
-            jsonBody = buildKugouUserPlaylistPayload(creds.userid, creds.token, 1, 50),
+            jsonBody = buildKugouUserPlaylistPayload(creds.userid, creds.token, 1, 100),
             routerHost = KUGOU_PLAYLIST_ROUTER,
             creds = creds,
         )
@@ -783,25 +783,27 @@ object KugouConceptClient {
     }
 
     /**
-     * Fetches tracks inside a Kugou user playlist.
+     * Fetches tracks inside a Kugou user playlist across multiple pages.
      *
      * Callers may pass either a provider-native `listid` (numeric) or a
      * `global_collection_id` (`collection_...`). The newer
-     * `/v4/get_list_all_file_v3` endpoint requires `listid`, so a global id is
-     * mapped through the cached/newly fetched playlist list. The previous
-     * `/v4/get_list_all_file` (global_collection_id) stays as a compatibility
-     * fallback when v3 fails or yields no rows.
+     * `/v4/get_list_all_file_v3` endpoint caps each page at 100 rows and
+     * requires `listid`, so a global id is mapped through the cached/newly
+     * fetched playlist list and paginated until exhausted or [limit] is reached.
+     * The previous `/v4/get_list_all_file` (global_collection_id) stays as a
+     * paginated compatibility fallback when v3 fails or yields no rows.
      */
     suspend fun getUserPlaylistTracksResult(
         globalCollectionId: String,
-        limit: Int = 60,
+        limit: Int = 2000,
     ): KugouResult<List<KugouTrack>> = withContext(Dispatchers.IO) {
         ensureFreshLoginToken()
         val creds = KugouConceptStore.state.value
         if (!creds.isLoggedIn) return@withContext KugouResult.NotLoggedIn
         val cleanId = globalCollectionId.trim()
         if (cleanId.isBlank()) return@withContext KugouResult.Empty("歌单标识为空")
-        val pageSize = limit.coerceIn(1, 100)
+        val targetLimit = limit.coerceAtLeast(1)
+        val maxPages = ((targetLimit + 99) / 100).coerceIn(1, 30)
 
         var entry = cachedPlaylist(creds, cleanId)
         var listId = entry?.id?.takeIf { it.isNotBlank() }
@@ -825,22 +827,43 @@ object KugouConceptClient {
 
         var v3Outcome: KugouResult<List<KugouTrack>>? = null
         if (listId != null) {
-            val result = executeGatewayResult(
-                path = "/v4/get_list_all_file_v3",
-                method = "POST",
-                jsonBody = buildKugouPlaylistTracksV3Payload(
-                    listId = listId,
-                    userId = creds.userid,
-                    token = creds.token,
-                    page = 1,
-                    pageSize = pageSize,
-                    type = entry?.type ?: 0,
-                ),
-                routerHost = KUGOU_PLAYLIST_ROUTER,
-                creds = creds,
-            )
-            val tracks = parseKugouPlaylistTracks(result.body.orEmpty())
-            v3Outcome = kugouPlaylistOutcome(result, tracks, "歌单为空")
+            val collected = ArrayList<KugouTrack>()
+            val seen = HashSet<String>()
+            var firstOutcome: KugouResult<List<KugouTrack>>? = null
+            for (page in 1..maxPages) {
+                if (collected.size >= targetLimit) break
+                currentCoroutineContext().ensureActive()
+                val pageSize = minOf(100, targetLimit - collected.size)
+                val result = executeGatewayResult(
+                    path = "/v4/get_list_all_file_v3",
+                    method = "POST",
+                    jsonBody = buildKugouPlaylistTracksV3Payload(
+                        listId = listId,
+                        userId = creds.userid,
+                        token = creds.token,
+                        page = page,
+                        pageSize = pageSize,
+                        type = entry?.type ?: 0,
+                    ),
+                    routerHost = KUGOU_PLAYLIST_ROUTER,
+                    creds = creds,
+                )
+                val pageTracks = parseKugouPlaylistTracks(result.body.orEmpty())
+                val outcome = kugouPlaylistOutcome(result, pageTracks, "歌单为空")
+                if (page == 1) firstOutcome = outcome
+                if (outcome !is KugouResult.Success) break
+                var added = 0
+                for (track in pageTracks) {
+                    val key = "${track.hash.lowercase()}|${track.albumAudioId}"
+                    if (seen.add(key)) {
+                        collected += track
+                        added++
+                        if (collected.size >= targetLimit) break
+                    }
+                }
+                if (added == 0 || pageTracks.size < pageSize) break
+            }
+            v3Outcome = if (collected.isNotEmpty()) KugouResult.Success(collected) else firstOutcome
             val succeeded = v3Outcome
             if (succeeded is KugouResult.Success) return@withContext succeeded
         }
@@ -849,21 +872,42 @@ object KugouConceptClient {
         val gcid = entry?.globalCollectionId?.takeIf { it.isNotBlank() }
             ?: cleanId.takeIf { it.toLongOrNull() == null }
         if (!gcid.isNullOrBlank()) {
-            val legacyResult = executeGatewayResult(
-                path = "/v4/get_list_all_file",
-                method = "POST",
-                jsonBody = buildKugouPlaylistTracksLegacyPayload(
-                    globalCollectionId = gcid,
-                    userId = creds.userid,
-                    token = creds.token,
-                    page = 1,
-                    pageSize = pageSize,
-                ),
-                routerHost = KUGOU_PLAYLIST_ROUTER,
-                creds = creds,
-            )
-            val legacyTracks = parseKugouPlaylistTracks(legacyResult.body.orEmpty())
-            val legacyOutcome = kugouPlaylistOutcome(legacyResult, legacyTracks, "歌单为空")
+            val collected = ArrayList<KugouTrack>()
+            val seen = HashSet<String>()
+            var firstOutcome: KugouResult<List<KugouTrack>>? = null
+            for (page in 1..maxPages) {
+                if (collected.size >= targetLimit) break
+                currentCoroutineContext().ensureActive()
+                val pageSize = minOf(100, targetLimit - collected.size)
+                val legacyResult = executeGatewayResult(
+                    path = "/v4/get_list_all_file",
+                    method = "POST",
+                    jsonBody = buildKugouPlaylistTracksLegacyPayload(
+                        globalCollectionId = gcid,
+                        userId = creds.userid,
+                        token = creds.token,
+                        page = page,
+                        pageSize = pageSize,
+                    ),
+                    routerHost = KUGOU_PLAYLIST_ROUTER,
+                    creds = creds,
+                )
+                val legacyTracks = parseKugouPlaylistTracks(legacyResult.body.orEmpty())
+                val outcome = kugouPlaylistOutcome(legacyResult, legacyTracks, "歌单为空")
+                if (page == 1) firstOutcome = outcome
+                if (outcome !is KugouResult.Success) break
+                var added = 0
+                for (track in legacyTracks) {
+                    val key = "${track.hash.lowercase()}|${track.albumAudioId}"
+                    if (seen.add(key)) {
+                        collected += track
+                        added++
+                        if (collected.size >= targetLimit) break
+                    }
+                }
+                if (added == 0 || legacyTracks.size < pageSize) break
+            }
+            val legacyOutcome = if (collected.isNotEmpty()) KugouResult.Success(collected) else firstOutcome
             if (legacyOutcome is KugouResult.Success) return@withContext legacyOutcome
             // Prefer the v3 answer when it was a successful empty response or
             // failed; otherwise report the legacy result.
@@ -871,7 +915,7 @@ object KugouConceptClient {
             if (primary is KugouResult.Empty || primary is KugouResult.Failed) {
                 return@withContext primary
             }
-            return@withContext legacyOutcome
+            return@withContext legacyOutcome ?: KugouResult.Empty("歌单为空")
         }
         when (val outcome = v3Outcome) {
             is KugouResult.Success, is KugouResult.Failed, is KugouResult.Empty -> outcome
@@ -882,7 +926,7 @@ object KugouConceptClient {
     }
 
     /** Legacy list-returning API; failures are logged and yield an empty list. */
-    suspend fun getUserPlaylistTracks(globalCollectionId: String, limit: Int = 60): List<KugouTrack> {
+    suspend fun getUserPlaylistTracks(globalCollectionId: String, limit: Int = 2000): List<KugouTrack> {
         return when (val result = getUserPlaylistTracksResult(globalCollectionId, limit)) {
             is KugouResult.Success -> result.data
             KugouResult.NotLoggedIn -> emptyList()

@@ -639,6 +639,78 @@ object SodaMusicClient {
         )
     }
 
+    /**
+     * Walks cursor pagination on `/luna/playlist/detail` until exhausted or
+     * [maxTracks] is reached (capped at 25 pages). Deduplicates by track ID.
+     */
+    suspend fun getAllPlaylistTracks(
+        playlistId: String,
+        maxTracks: Int = 2000,
+    ): SodaPlaylistTracksResult = withContext(Dispatchers.IO) {
+        val target = maxTracks.coerceAtLeast(1)
+        val collected = ArrayList<SodaTrack>()
+        val seenIds = HashSet<String>()
+        var cursor = ""
+        var title: String? = null
+        var total = 0
+        var lastResult: SodaPlaylistTracksResult? = null
+
+        for (page in 1..25) {
+            currentCoroutineContext().ensureActive()
+            val prevCursor = cursor
+            val res = getPlaylistTracks(
+                playlistId = playlistId,
+                limit = minOf(100, target - collected.size),
+                cursor = prevCursor,
+            )
+            lastResult = res
+            if (title.isNullOrBlank() && !res.title.isNullOrBlank()) title = res.title
+            if (total == 0 && res.total > 0) total = res.total
+
+            if (page == 1 && res.tracks.isEmpty() && !res.error.isNullOrBlank()) {
+                return@withContext res
+            }
+
+            var added = 0
+            for (track in res.tracks) {
+                if (seenIds.add(track.id)) {
+                    collected += track
+                    added++
+                    if (collected.size >= target) break
+                }
+            }
+
+            if (collected.size >= target ||
+                !res.hasMore ||
+                res.nextCursor.isBlank() ||
+                res.nextCursor == prevCursor ||
+                added == 0
+            ) {
+                return@withContext SodaPlaylistTracksResult(
+                    playlistId = playlistId.trim(),
+                    title = title,
+                    tracks = collected,
+                    nextCursor = res.nextCursor,
+                    hasMore = res.hasMore && collected.size >= target,
+                    total = maxOf(total, collected.size),
+                    error = if (collected.isEmpty()) res.error else null,
+                    requiresLogin = if (collected.isEmpty()) res.requiresLogin else false,
+                    rateLimited = if (collected.isEmpty()) res.rateLimited else false,
+                )
+            }
+            cursor = res.nextCursor
+        }
+
+        SodaPlaylistTracksResult(
+            playlistId = playlistId.trim(),
+            title = title,
+            tracks = collected,
+            nextCursor = cursor,
+            hasMore = lastResult?.hasMore == true,
+            total = maxOf(total, collected.size),
+        )
+    }
+
     /** Fetches Soda Music recommendation feed (`/luna/pc/feed/song-tab`: default / familiar / fresh). */
     suspend fun getRecommendationFeed(mode: String = "default", limit: Int = 20): List<SodaTrack> =
         withContext(Dispatchers.IO) {

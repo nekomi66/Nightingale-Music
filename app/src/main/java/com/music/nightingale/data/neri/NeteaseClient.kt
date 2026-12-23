@@ -207,60 +207,122 @@ object NeteaseClient {
             parseSearchTracks(body)
         }
 
-    /** Fetches tracks from a public Netease playlist (e.g. Hot Chart 3778678, New Chart 3779629). */
-    suspend fun getPlaylistTracks(playlistId: Long, limit: Int = 30): List<NeteaseTrack> =
+    /** Fetches tracks from a Netease playlist (resolving all `trackIds` in chunks when `tracks` is truncated). */
+    suspend fun getPlaylistTracks(playlistId: Long, limit: Int = 2000): List<NeteaseTrack> =
         withContext(Dispatchers.IO) {
+            val safeLimit = limit.coerceAtLeast(1)
+            val detailN = safeLimit.coerceIn(1, 1000)
             val body = runCatching {
                 postWeApi(
                     "https://music.163.com/weapi/v6/playlist/detail",
-                    mapOf("id" to playlistId, "n" to limit, "s" to 0),
+                    mapOf("id" to playlistId, "n" to detailN, "s" to 0),
                 )
             }.getOrNull().orEmpty()
 
-            parsePlaylistTracks(body, limit).ifEmpty {
+            var parsed = parsePlaylistDetail(body, safeLimit)
+            if (parsed.tracksById.isEmpty() && parsed.trackIds.isEmpty()) {
                 // Some user-created/liked playlists answer the weapi detail
-                // endpoint without a tracks array. The plain v6 detail endpoint
+                // endpoint without tracks or trackIds. The plain v6 detail endpoint
                 // accepts the same session cookie and is a reliable fallback.
                 currentCoroutineContext().ensureActive()
                 val direct = runCatching {
                     getPlain("https://music.163.com/api/v6/playlist/detail?id=$playlistId")
                 }.getOrNull()
-                parsePlaylistTracks(direct.orEmpty(), limit)
+                parsed = parsePlaylistDetail(direct.orEmpty(), safeLimit)
+            }
+
+            val tracksById = LinkedHashMap(parsed.tracksById)
+            val trackIds = parsed.trackIds
+            val missingIds = missingPlaylistTrackIds(trackIds, tracksById)
+
+            if (missingIds.isNotEmpty()) {
+                for (chunk in missingIds.chunked(PLAYLIST_DETAIL_CHUNK_SIZE)) {
+                    currentCoroutineContext().ensureActive()
+                    val resolved = resolveSongDetailsChunk(chunk)
+                    resolved.forEach { tracksById.putIfAbsent(it.id, it) }
+                }
+            }
+
+            if (trackIds.isNotEmpty()) {
+                trackIds.mapNotNull { tracksById[it] }.take(safeLimit)
+            } else {
+                tracksById.values.take(safeLimit)
             }
         }
 
-    private fun parsePlaylistTracks(body: String, limit: Int): List<NeteaseTrack> {
-        val root = runCatching { JSONObject(body) }.getOrNull() ?: return emptyList()
-        val playlist = root.optJSONObject("playlist") ?: return emptyList()
-        val tracks = playlist.optJSONArray("tracks")
-        if (tracks != null && tracks.length() > 0) {
-            return buildList {
-                for (i in 0 until minOf(tracks.length(), limit)) {
-                    parseTrackObject(tracks.optJSONObject(i) ?: continue)?.let(::add)
-                }
+    private fun resolveSongDetailsChunk(chunk: List<Long>): List<NeteaseTrack> {
+        if (chunk.isEmpty()) return emptyList()
+        val cJson = chunk.joinToString(",", "[", "]") { "{\"id\":$it}" }
+        val weApiSongs = runCatching {
+            val body = postWeApi(
+                "https://music.163.com/weapi/v3/song/detail",
+                mapOf("c" to cJson),
+            )
+            parseSongsArray(body)
+        }.getOrDefault(emptyList())
+        if (weApiSongs.isNotEmpty()) return weApiSongs
+
+        // Fallback to plain GET in sub-chunks of 100 to avoid HTTP 414 URI Too Long.
+        return buildList {
+            for (sub in chunk.chunked(PLAYLIST_PLAIN_CHUNK_SIZE)) {
+                val plainSongs = runCatching {
+                    val body = getPlain(
+                        "https://music.163.com/api/song/detail/?ids=%5B${sub.joinToString(",")}%5D",
+                    )
+                    parseSongsArray(body)
+                }.getOrDefault(emptyList())
+                addAll(plainSongs)
             }
         }
-        // A few private/liked playlists return only trackIds in the detail
-        // payload. Resolve those ids with the public song-detail endpoint.
-        val ids = playlist.optJSONArray("trackIds") ?: return emptyList()
-        val idList = buildList {
-            for (i in 0 until minOf(ids.length(), limit)) {
-                val obj = ids.optJSONObject(i) ?: continue
-                val id = obj.optLong("id", 0L)
-                if (id > 0L) add(id)
-            }
-        }
-        if (idList.isEmpty()) return emptyList()
-        val body = runCatching {
-            getPlain("https://music.163.com/api/song/detail/?ids=%5B${idList.joinToString(",")}%5D")
-        }.getOrNull() ?: return emptyList()
+    }
+
+    private fun parseSongsArray(body: String): List<NeteaseTrack> {
         val songs = runCatching { JSONObject(body).optJSONArray("songs") }.getOrNull() ?: return emptyList()
         return buildList {
-            for (i in 0 until minOf(songs.length(), limit)) {
+            for (i in 0 until songs.length()) {
                 parseTrackObject(songs.optJSONObject(i) ?: continue)?.let(::add)
             }
         }
     }
+
+    private fun parsePlaylistDetail(body: String, limit: Int): NeteasePlaylistDetail {
+        val root = runCatching { JSONObject(body) }.getOrNull() ?: return NeteasePlaylistDetail()
+        val playlist = root.optJSONObject("playlist") ?: return NeteasePlaylistDetail()
+        val tracksById = LinkedHashMap<Long, NeteaseTrack>()
+        val tracks = playlist.optJSONArray("tracks")
+        if (tracks != null) {
+            for (i in 0 until tracks.length()) {
+                val parsed = parseTrackObject(tracks.optJSONObject(i) ?: continue) ?: continue
+                tracksById.putIfAbsent(parsed.id, parsed)
+            }
+        }
+        val ids = playlist.optJSONArray("trackIds")
+        val trackIds = if (ids != null) {
+            val seen = HashSet<Long>()
+            buildList {
+                for (i in 0 until ids.length()) {
+                    if (size >= limit) break
+                    val obj = ids.optJSONObject(i) ?: continue
+                    val id = obj.optLong("id", 0L)
+                    if (id > 0L && seen.add(id)) add(id)
+                }
+            }
+        } else {
+            emptyList()
+        }
+        return NeteasePlaylistDetail(tracksById = tracksById, trackIds = trackIds)
+    }
+
+    private data class NeteasePlaylistDetail(
+        val tracksById: Map<Long, NeteaseTrack> = emptyMap(),
+        val trackIds: List<Long> = emptyList(),
+    )
+
+    internal fun missingPlaylistTrackIds(trackIds: List<Long>, tracksById: Map<Long, *>): List<Long> =
+        trackIds.filter { it !in tracksById }
+
+    private val PLAYLIST_DETAIL_CHUNK_SIZE = 300
+    private val PLAYLIST_PLAIN_CHUNK_SIZE = 100
 
     private fun getPlain(url: String): String {
         val request = Request.Builder()

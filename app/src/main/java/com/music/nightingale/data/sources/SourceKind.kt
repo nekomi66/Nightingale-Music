@@ -179,8 +179,8 @@ enum class SourceKind(
 
     JIOSAAVN(
         label = "JioSaavn",
-        detail = "Optional JioSaavn streams up to 320kbps AAC/MP4. Catalogue matching can select the wrong song.",
-        labels = listOf("High Quality", "320kbps"),
+        detail = "可选海外源（最高 320kbps AAC），曲库匹配偶尔可能偏差",
+        labels = listOf("高品", "320kbps"),
         needsServer = false,
         canServeLossless = false,
         worthPrefetching = true,
