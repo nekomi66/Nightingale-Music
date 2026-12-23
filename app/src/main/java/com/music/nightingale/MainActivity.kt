@@ -3289,37 +3289,13 @@ private fun NightingaleApp(
                             )
                         } else if (pageRoute == AppRoute.ExploreFeed) {
                             com.music.nightingale.ui.screens.ExploreFeedScreen(
-                                currentSong = player.song,
-                                isPlaying = player.isPlaying,
-                                isLoadingPlayback = playPauseBusy,
-                                positionMs = player.position.positionMs,
-                                durationMs = player.durationMs,
-                                lyrics = lyrics,
-                                isFavoritedOf = { song -> likeStatusOf(song) == LikeStatus.LIKE },
-                                bottomInset = 24.dp,
-                                onPlaySong = { song, feedSongs ->
-                                    val idx = feedSongs.indexOfFirst { it.videoId == song.videoId }.coerceAtLeast(0)
+                                currentSong = playerSong ?: player.song,
+                                onPlayFeedAt = { feedSongs, idx ->
                                     playFrom(
                                         allSongs = feedSongs,
                                         allIndex = idx,
                                         source = QueueSource("探索推荐流", PlaybackSourceType.EXPLORE),
                                     )
-                                },
-                                onPlayPause = { togglePlayPause() },
-                                onSeekTo = { targetMs ->
-                                    controller?.let { c ->
-                                        val dur = c.duration
-                                        c.seekTo(
-                                            if (dur > 0L) targetMs.coerceIn(0L, (dur - SEEK_END_GUARD_MS).coerceAtLeast(0L))
-                                            else targetMs.coerceAtLeast(0L),
-                                        )
-                                    }
-                                },
-                                onToggleFavorite = { song -> toggleLikeOf(song) },
-                                onOpenSongMenu = { song -> songActions = song },
-                                onOpenFullPlayer = {
-                                    if (reducePlayerMotion) showNowPlaying = true
-                                    else playerSheetMotion.open()
                                 },
                                 onOpenFeedSourceSettings = {
                                     navigator.push(
@@ -3328,6 +3304,7 @@ private fun NightingaleApp(
                                         ),
                                     )
                                 },
+                                playerContent = nowPlaying,
                             )
                         } else if (pageRoute is AppRoute.SettingsChoice) {
                             SettingsChoicePage(
@@ -3618,37 +3595,13 @@ private fun NightingaleApp(
                             )
                         } else when ((destination as? AppDestination.Tab)?.index ?: selectedTab) {
                             TAB_EXPLORE_FEED -> com.music.nightingale.ui.screens.ExploreFeedScreen(
-                                currentSong = player.song,
-                                isPlaying = player.isPlaying,
-                                isLoadingPlayback = playPauseBusy,
-                                positionMs = player.position.positionMs,
-                                durationMs = player.durationMs,
-                                lyrics = lyrics,
-                                isFavoritedOf = { song -> likeStatusOf(song) == LikeStatus.LIKE },
-                                bottomInset = if (useSideNavRail) 24.dp else 94.dp,
-                                onPlaySong = { song, feedSongs ->
-                                    val idx = feedSongs.indexOfFirst { it.videoId == song.videoId }.coerceAtLeast(0)
+                                currentSong = playerSong ?: player.song,
+                                onPlayFeedAt = { feedSongs, idx ->
                                     playFrom(
                                         allSongs = feedSongs,
                                         allIndex = idx,
                                         source = QueueSource("探索推荐流", PlaybackSourceType.EXPLORE),
                                     )
-                                },
-                                onPlayPause = { togglePlayPause() },
-                                onSeekTo = { targetMs ->
-                                    controller?.let { c ->
-                                        val dur = c.duration
-                                        c.seekTo(
-                                            if (dur > 0L) targetMs.coerceIn(0L, (dur - SEEK_END_GUARD_MS).coerceAtLeast(0L))
-                                            else targetMs.coerceAtLeast(0L),
-                                        )
-                                    }
-                                },
-                                onToggleFavorite = { song -> toggleLikeOf(song) },
-                                onOpenSongMenu = { song -> songActions = song },
-                                onOpenFullPlayer = {
-                                    if (reducePlayerMotion) showNowPlaying = true
-                                    else playerSheetMotion.open()
                                 },
                                 onOpenFeedSourceSettings = {
                                     navigator.push(
@@ -3657,6 +3610,7 @@ private fun NightingaleApp(
                                         ),
                                     )
                                 },
+                                playerContent = nowPlaying,
                             )
                             TAB_HOME -> HomeScreen(
                                 state = visibleHomeState,
