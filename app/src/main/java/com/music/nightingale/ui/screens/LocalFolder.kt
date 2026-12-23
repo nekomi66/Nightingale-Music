@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -148,6 +149,12 @@ class LocalFolder(
     val playlists: List<LocalGroup> = emptyList(),
     /** Puts "New playlist" at the head of the Playlists tab. */
     val onCreatePlaylist: (() -> Unit)? = null,
+    /** Local Music only: device directory paths manually excluded from scans. */
+    val excludedFolders: Set<String> = emptySet(),
+    /** Local Music only: excludes a device directory from Local Music scans. */
+    val onExcludeFolder: ((String) -> Unit)? = null,
+    /** Local Music only: restores a previously excluded device directory. */
+    val onRestoreFolder: ((String) -> Unit)? = null,
 )
 
 enum class LocalFolderTab {
@@ -292,8 +299,12 @@ internal fun LazyListScope.localFolderItems(
     }
 
     val grid = folder.viewType == LibraryViewType.GRID
+    val hasExcludedInFoldersTab = state.tab == LocalFolderTab.FOLDERS &&
+        folder.excludedFolders.isNotEmpty() &&
+        folder.onRestoreFolder != null
     val empty = when (state.tab) {
         LocalFolderTab.SONGS -> songs.isEmpty()
+        LocalFolderTab.FOLDERS -> groups.isEmpty() && !hasExcludedInFoldersTab
         else -> groups.isEmpty()
     }
     if (empty) {
@@ -379,26 +390,64 @@ internal fun LazyListScope.localFolderItems(
             }
         }
 
-        LocalFolderTab.ALBUMS, LocalFolderTab.PLAYLISTS, LocalFolderTab.FOLDERS -> if (grid) {
-            gridRows(groups, columns, key = { it.browseId }) { group ->
-                AlbumGridCard(
-                    group = group,
-                    palette = palette,
-                    selected = group.browseId in state.selectedGroups,
-                    onClick = groupClick,
-                    onLongPress = { groupHold(group) },
-                )
+        LocalFolderTab.ALBUMS, LocalFolderTab.PLAYLISTS, LocalFolderTab.FOLDERS -> {
+            if (grid) {
+                gridRows(groups, columns, key = { it.browseId }) { group ->
+                    AlbumGridCard(
+                        group = group,
+                        palette = palette,
+                        selected = group.browseId in state.selectedGroups,
+                        onClick = groupClick,
+                        onLongPress = { groupHold(group) },
+                    )
+                }
+            } else {
+                items(groups, key = { it.browseId }) { group ->
+                    val folderPath = if (state.tab == LocalFolderTab.FOLDERS) {
+                        LocalGroups.directoryPathOf(group.browseId)
+                    } else {
+                        null
+                    }
+                    val excludeAction = if (folderPath != null && folder.onExcludeFolder != null) {
+                        { folder.onExcludeFolder.invoke(folderPath) }
+                    } else {
+                        null
+                    }
+                    AlbumRow(
+                        group = group,
+                        palette = palette,
+                        selected = group.browseId in state.selectedGroups,
+                        onClick = groupClick,
+                        onLongPress = { groupHold(group) },
+                        onExcludeFolder = excludeAction,
+                    )
+                    FolderDivider(palette)
+                }
             }
-        } else {
-            items(groups, key = { it.browseId }) { group ->
-                AlbumRow(
-                    group = group,
-                    palette = palette,
-                    selected = group.browseId in state.selectedGroups,
-                    onClick = groupClick,
-                    onLongPress = { groupHold(group) },
-                )
-                FolderDivider(palette)
+
+            if (hasExcludedInFoldersTab && query.isBlank()) {
+                val excludedList = folder.excludedFolders.sorted()
+                item(key = "excluded-folders-header") {
+                    Text(
+                        text = "已屏蔽的文件夹 (${excludedList.size})",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = palette.onBackgroundVariant,
+                        modifier = Modifier.padding(
+                            start = PAGE_GUTTER,
+                            end = PAGE_GUTTER,
+                            top = 18.dp,
+                            bottom = 6.dp,
+                        ),
+                    )
+                }
+                items(excludedList, key = { "excluded-$it" }) { path ->
+                    ExcludedFolderRow(
+                        path = path,
+                        palette = palette,
+                        onRestore = { folder.onRestoreFolder.invoke(path) },
+                    )
+                    FolderDivider(palette)
+                }
             }
         }
     }
@@ -733,6 +782,7 @@ private fun AlbumRow(
     selected: Boolean,
     onClick: (LocalGroup) -> Unit,
     onLongPress: () -> Unit,
+    onExcludeFolder: (() -> Unit)? = null,
 ) {
     val art = group.coverArt()
     val shape = RoundedCornerShape(8.dp)
@@ -766,7 +816,66 @@ private fun AlbumRow(
             palette = palette,
             modifier = Modifier.weight(1f),
         )
+        if (onExcludeFolder != null) {
+            IconButton(onClick = onExcludeFolder) {
+                Icon(
+                    imageVector = Icons.Rounded.VisibilityOff,
+                    contentDescription = "屏蔽此文件夹",
+                    tint = palette.onBackgroundVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
         TrailingGlyph(selected = selected, palette = palette)
+    }
+}
+
+@Composable
+private fun ExcludedFolderRow(
+    path: String,
+    palette: ArtworkPalette,
+    onRestore: () -> Unit,
+) {
+    val normalized = path.trimEnd('/')
+    val title = normalized.substringAfterLast('/').ifBlank { normalized }
+    val subtitle = normalized.substringBeforeLast('/', "")
+        .removePrefix("/storage/emulated/0/")
+        .removePrefix("/storage/emulated/0")
+        .ifBlank { normalized }
+    val shape = RoundedCornerShape(8.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = PAGE_GUTTER, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(52.dp)
+                .clip(shape)
+                .background(palette.onBackground.copy(alpha = 0.08f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.VisibilityOff,
+                contentDescription = null,
+                tint = palette.onBackgroundVariant,
+                modifier = Modifier.size(22.dp),
+            )
+        }
+        Spacer(Modifier.width(16.dp))
+        GroupLabels(
+            title = title,
+            subtitle = subtitle,
+            palette = palette,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onRestore) {
+            Text(
+                text = "恢复",
+                color = palette.accent,
+            )
+        }
     }
 }
 

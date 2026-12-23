@@ -106,5 +106,47 @@ class ExploreFeedRepositoryTest {
         val snap = com.music.nightingale.data.domestic.ExploreFeedSession.state.value
         assertEquals(2, snap.activeIndex)
         assertTrue(ExploreFeedRepository.dedupKey("歌C", "歌手3") in snap.seenKeys)
+        assertEquals(25, com.music.nightingale.data.domestic.ExploreFeedSession.AUTO_REFRESH_AT_TRACK)
+    }
+
+    @Test
+    fun trackMatcherRejectsPianoRearrangeForOriginalSong() {
+        val target = com.music.nightingale.data.sources.TrackMatcher.Target(
+            title = "桃源郷で救済を (feat. 桃寝ちのい)",
+            artist = "ぺぽよ",
+            durationSec = 210,
+        )
+        val pianoCover = song("cover1", "桃源郷で救済を (piano rearrange)", "ぺぽよ")
+        val score = com.music.nightingale.data.sources.TrackMatcher.score(pianoCover, target)
+        assertEquals(null, score)
+    }
+
+    @Test
+    fun localMediaRepositoryExcludesExactAndNestedFoldersOnly() {
+        val excluded = setOf("/storage/emulated/0/FL Studio Mobile")
+        assertTrue(
+            com.music.nightingale.data.LocalMediaRepository.isExcludedFolder(
+                "/storage/emulated/0/FL Studio Mobile/kick.wav",
+                excluded,
+            ),
+        )
+        assertTrue(
+            com.music.nightingale.data.LocalMediaRepository.isExcludedFolder(
+                "/storage/emulated/0/FL Studio Mobile/My Samples/synth.mp3",
+                excluded,
+            ),
+        )
+        assertTrue(
+            !com.music.nightingale.data.LocalMediaRepository.isExcludedFolder(
+                "/storage/emulated/0/FL Studio Mobile Exports/song.flac",
+                excluded,
+            ),
+        )
+        assertTrue(
+            !com.music.nightingale.data.LocalMediaRepository.isExcludedFolder(
+                "/storage/emulated/0/Music/song.flac",
+                excluded,
+            ),
+        )
     }
 }

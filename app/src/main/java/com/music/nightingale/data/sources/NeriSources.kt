@@ -193,7 +193,10 @@ class BiliSource(
         private val BILI_NOISE_KEYWORDS = listOf(
             "翻唱", "伴奏", "消音", "鬼畜", "教学", "教程", "试听", "片段",
             "预告", "反应", "reaction", "cover", "karaoke", "instrumental",
-            "ktv", "钢琴版", "吉他版", "纯音乐", "sped up", "0.8x", "1.2x", "降调", "升调",
+            "ktv", "钢琴版", "吉他版", "纯音乐", "钢琴", "吉他", "改编", "编曲", "八音盒",
+            "piano", "rearrange", "arrange", "arrangement", "musicbox", "music box",
+            "off vocal", "offvocal", "acoustic", "remix", "ピアノ", "アレンジ",
+            "sped up", "0.8x", "1.2x", "降调", "升调",
         )
         private val BILI_TAG_BRACKETS = Regex("""[\[【(（](?:[^\]】)）]{0,18}(?:hi-?res|flac|无损|音质|歌词|mv|动态|4k|1080p|杜比|全景声)[^\]】)）]{0,18})[\]】)）]""", RegexOption.IGNORE_CASE)
 

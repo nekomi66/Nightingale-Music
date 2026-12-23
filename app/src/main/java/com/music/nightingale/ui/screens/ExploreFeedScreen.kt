@@ -59,24 +59,28 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.activity.compose.BackHandler
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.nightingale.data.domestic.ExploreFeedRepository
 import com.music.nightingale.data.domestic.ExploreFeedSession
 import com.music.nightingale.data.domestic.ExploreFeedSource
 import com.music.nightingale.data.model.Song
 import com.music.nightingale.data.settings.AppSettings
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
  * Explore recommendation music feed that embeds Nightingale's genuine native [NowPlayingScreen]
  * directly, backed by process-lifetime [ExploreFeedSession] so returning to the Explore tab
- * resumes right where the listener left off without restarting from song #1, and refreshing
- * truly fetches unseen next-page tracks.
+ * resumes right where the listener left off without restarting from song #1, refreshes
+ * automatically upon reaching the 25th track, and keeps the Media3 queue in sync.
  */
 @Composable
 fun ExploreFeedScreen(
     currentSong: Song?,
     onPlayFeedAt: (List<Song>, Int) -> Unit,
+    onAppendToFeedQueue: (List<Song>) -> Unit = {},
     onOpenFeedSourceSettings: () -> Unit,
     playerContent: @Composable (
         song: Song,
@@ -96,67 +100,92 @@ fun ExploreFeedScreen(
     var loadingMore by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var sourceSheetOpen by remember { mutableStateOf(false) }
+    var loadJob by remember { mutableStateOf<Job?>(null) }
+    var prefetchJob by remember { mutableStateOf<Job?>(null) }
+    var loadGeneration by remember { mutableStateOf(0) }
+    var autoRefreshedBatchId by remember { mutableStateOf(-1) }
+
+    BackHandler(enabled = sourceSheetOpen) {
+        sourceSheetOpen = false
+    }
 
     fun loadFreshBatch(targetSource: ExploreFeedSource, isExplicitRefresh: Boolean) {
-        scope.launch {
+        loadJob?.cancel()
+        prefetchJob?.cancel()
+        loadingMore = false
+        val gen = ++loadGeneration
+        loadJob = scope.launch {
             if (isExplicitRefresh) {
                 refreshingBatch = true
             } else {
                 loadingInitial = true
             }
             errorMessage = null
-            val cur = ExploreFeedSession.state.value
-            val startPage = if (cur.source == targetSource && isExplicitRefresh) {
-                cur.nextPage.coerceAtLeast(2)
-            } else {
-                1
-            }
-            val allSeen = HashSet<String>(cur.seenKeys).apply {
-                if (isExplicitRefresh) {
-                    cur.items.forEach { add(ExploreFeedRepository.dedupKey(it.song.title, it.song.artist)) }
+            try {
+                val cur = ExploreFeedSession.state.value
+                val startPage = if (cur.source == targetSource && isExplicitRefresh) {
+                    cur.nextPage.coerceAtLeast(2)
+                } else {
+                    1
                 }
-            }
-            val (batch, nextPageAfter) = runCatching {
-                ExploreFeedRepository.fetchFreshBatch(
-                    source = targetSource,
-                    startPage = startPage,
-                    seenKeys = allSeen,
-                    pageSize = 18,
-                )
-            }.getOrDefault(emptyList<com.music.nightingale.data.domestic.ExploreFeedItem>() to (startPage + 1))
-
-            if (batch.isNotEmpty()) {
-                val firstKey = ExploreFeedRepository.dedupKey(batch[0].song.title, batch[0].song.artist)
-                ExploreFeedSession.update { prev ->
-                    prev.copy(
+                val allSeen = HashSet<String>(cur.seenKeys).apply {
+                    if (isExplicitRefresh) {
+                        cur.items.forEach { add(ExploreFeedRepository.dedupKey(it.song.title, it.song.artist)) }
+                    }
+                }
+                val (batch, nextPageAfter) = runCatching {
+                    ExploreFeedRepository.fetchFreshBatch(
                         source = targetSource,
-                        items = batch,
-                        activeIndex = 0,
-                        nextPage = nextPageAfter,
-                        seenKeys = allSeen + firstKey,
+                        startPage = startPage,
+                        seenKeys = allSeen,
+                        pageSize = ExploreFeedSession.AUTO_REFRESH_AT_TRACK,
                     )
+                }.getOrDefault(emptyList<com.music.nightingale.data.domestic.ExploreFeedItem>() to (startPage + 1))
+
+                if (!isActive || gen != loadGeneration) return@launch
+                if (ExploreFeedSource.fromKey(AppSettings.exploreFeedSource.value) != targetSource) return@launch
+
+                if (batch.isNotEmpty()) {
+                    val firstKey = ExploreFeedRepository.dedupKey(batch[0].song.title, batch[0].song.artist)
+                    ExploreFeedSession.update { prev ->
+                        prev.copy(
+                            source = targetSource,
+                            items = batch,
+                            activeIndex = 0,
+                            nextPage = nextPageAfter,
+                            seenKeys = allSeen + firstKey,
+                            batchId = prev.batchId + 1,
+                        )
+                    }
+                    onPlayFeedAt(batch.map { it.song }, 0)
+                } else {
+                    errorMessage = "暂时未能获取到${targetSource.shortLabel}推荐流，请检查网络或切换其他推荐源"
                 }
-                onPlayFeedAt(batch.map { it.song }, 0)
-            } else {
-                errorMessage = "暂时未能获取到${targetSource.shortLabel}推荐流，请检查网络或切换其他推荐源"
+            } finally {
+                if (gen == loadGeneration) {
+                    loadingInitial = false
+                    refreshingBatch = false
+                }
             }
-            loadingInitial = false
-            refreshingBatch = false
         }
     }
 
-    // Load only when Explore has not loaded yet OR the user switched to a different source.
-    // Returning to the Explore tab with the same source preserves items & activeIndex!
+    // Load when Explore has not loaded yet OR the user switched to a different source.
+    // Returning to Explore while another song from Home/Search/Library is playing cleanly
+    // switches playback to the current Explore track so UI, audio, and lyrics stay in sync.
     LaunchedEffect(feedSource) {
         val cur = ExploreFeedSession.state.value
         if (cur.source == feedSource && cur.items.isNotEmpty()) {
-            // Sync to currently playing song if it belongs to this feed, without restarting playback.
             val playingId = currentSong?.videoId
-            if (playingId != null) {
-                val idx = cur.items.indexOfFirst { it.song.videoId == playingId }
-                if (idx >= 0 && idx != cur.activeIndex) {
+            val idx = if (playingId != null) cur.items.indexOfFirst { it.song.videoId == playingId } else -1
+            if (idx >= 0) {
+                if (idx != cur.activeIndex) {
                     ExploreFeedSession.setActiveIndex(idx)
                 }
+            } else {
+                // Another song from outside Explore was playing (or playback was idle):
+                // sync playback to the saved Explore track so cover/audio/lyrics never desync.
+                onPlayFeedAt(cur.items.map { it.song }, cur.activeIndex.coerceIn(0, cur.items.lastIndex))
             }
             return@LaunchedEffect
         }
@@ -176,39 +205,87 @@ fun ExploreFeedScreen(
         }
     }
 
-    // Prefetch next page automatically when approaching the tail of the recommendation list.
+    // Auto-refresh a brand-new recommendation feed when the listener reaches the 25th track.
+    LaunchedEffect(session.activeIndex, session.batchId, feedSource) {
+        if (
+            session.source == feedSource &&
+            session.items.size >= ExploreFeedSession.AUTO_REFRESH_AT_TRACK &&
+            session.activeIndex >= ExploreFeedSession.AUTO_REFRESH_AT_TRACK - 1 &&
+            autoRefreshedBatchId != session.batchId &&
+            !refreshingBatch &&
+            !loadingInitial
+        ) {
+            autoRefreshedBatchId = session.batchId
+            loadFreshBatch(feedSource, isExplicitRefresh = true)
+        }
+    }
+
+    // Prefetch next page automatically when approaching the tail before track 25,
+    // and append newly fetched tracks to the active Media3 queue so playback never stops short.
     LaunchedEffect(session.activeIndex, session.items.size, feedSource) {
-        if (session.source == feedSource && session.items.isNotEmpty() && !loadingMore && session.activeIndex >= session.items.size - 4) {
+        if (
+            session.source == feedSource &&
+            session.items.isNotEmpty() &&
+            session.items.size < ExploreFeedSession.AUTO_REFRESH_AT_TRACK &&
+            !loadingMore &&
+            !refreshingBatch &&
+            session.activeIndex >= session.items.size - 4
+        ) {
+            val expectedBatchId = session.batchId
             loadingMore = true
-            val cur = ExploreFeedSession.state.value
-            val seen = HashSet<String>(cur.seenKeys).apply {
-                cur.items.forEach { add(ExploreFeedRepository.dedupKey(it.song.title, it.song.artist)) }
-            }
-            val (more, nextPageAfter) = runCatching {
-                ExploreFeedRepository.fetchFreshBatch(
-                    source = feedSource,
-                    startPage = cur.nextPage,
-                    seenKeys = seen,
-                    pageSize = 15,
-                )
-            }.getOrDefault(emptyList<com.music.nightingale.data.domestic.ExploreFeedItem>() to (cur.nextPage + 1))
-            if (more.isNotEmpty()) {
-                ExploreFeedSession.update { prev ->
-                    if (prev.source != feedSource) prev
-                    else prev.copy(
-                        items = prev.items + more,
-                        nextPage = nextPageAfter,
-                    )
+            prefetchJob?.cancel()
+            prefetchJob = scope.launch {
+                try {
+                    val cur = ExploreFeedSession.state.value
+                    val seen = HashSet<String>(cur.seenKeys).apply {
+                        cur.items.forEach { add(ExploreFeedRepository.dedupKey(it.song.title, it.song.artist)) }
+                    }
+                    val remaining = (ExploreFeedSession.AUTO_REFRESH_AT_TRACK - cur.items.size).coerceAtLeast(10)
+                    val (more, nextPageAfter) = runCatching {
+                        ExploreFeedRepository.fetchFreshBatch(
+                            source = feedSource,
+                            startPage = cur.nextPage,
+                            seenKeys = seen,
+                            pageSize = remaining,
+                        )
+                    }.getOrDefault(emptyList<com.music.nightingale.data.domestic.ExploreFeedItem>() to (cur.nextPage + 1))
+                    if (isActive && more.isNotEmpty()) {
+                        var appendedSongs: List<Song> = emptyList()
+                        ExploreFeedSession.update { prev ->
+                            if (prev.source != feedSource || prev.batchId != expectedBatchId) {
+                                prev
+                            } else {
+                                val existingIds = prev.items.mapTo(HashSet()) { it.song.videoId }
+                                val uniqueMore = more.filter { it.song.videoId !in existingIds }
+                                appendedSongs = uniqueMore.map { it.song }
+                                prev.copy(
+                                    items = prev.items + uniqueMore,
+                                    nextPage = nextPageAfter,
+                                )
+                            }
+                        }
+                        if (appendedSongs.isNotEmpty()) {
+                            onAppendToFeedQueue(appendedSongs)
+                        }
+                    }
+                } finally {
+                    loadingMore = false
                 }
             }
-            loadingMore = false
         }
     }
 
     fun stepBy(delta: Int) {
         val cur = ExploreFeedSession.state.value
         if (cur.items.isEmpty()) return
-        val clamped = (cur.activeIndex + delta).coerceIn(0, cur.items.lastIndex)
+        val nextRaw = cur.activeIndex + delta
+        // Swiping past the last item (or reaching track 25) seamlessly triggers a fresh feed batch.
+        if (delta > 0 && nextRaw >= cur.items.size) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            loadFreshBatch(feedSource, isExplicitRefresh = true)
+            return
+        }
+        val clamped = nextRaw.coerceIn(0, cur.items.lastIndex)
         if (clamped == cur.activeIndex) return
         ExploreFeedSession.setActiveIndex(clamped)
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)

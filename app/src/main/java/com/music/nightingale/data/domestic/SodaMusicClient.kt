@@ -717,13 +717,13 @@ object SodaMusicClient {
             ensureDeviceIdentity()
             val accountKey = sodaSessionKey(SodaMusicStore.state.value.cookie).ifBlank { "guest" }
             val key = "$accountKey|$mode"
-            synchronized(feedLock) {
-                if (activeFeedIdentity != key) {
+            val state = synchronized(feedLock) {
+                if (activeFeedIdentity != accountKey) {
                     feedStates.clear()
-                    activeFeedIdentity = key
+                    activeFeedIdentity = accountKey
                 }
+                sodaFeedStateFor(feedStates[key], accountKey, mode)
             }
-            val state = sodaFeedStateFor(feedStates[key], accountKey, mode)
             val body = buildSodaFeedRequestBody(state)
             val result = lunaWithFallback(
                 path = "/luna/pc/feed/song-tab",
@@ -733,10 +733,14 @@ object SodaMusicClient {
             val parsed = parseSodaFeedResponse(raw)
             if (parsed.error != null) return@withContext emptyList()
             val tracks = parsed.tracks.take(limit)
-            feedStates[key] = advanceSodaFeedState(
-                state = state,
-                returnedTrackIds = parsed.tracks.map { it.id },
-            )
+            synchronized(feedLock) {
+                if (activeFeedIdentity == accountKey) {
+                    feedStates[key] = advanceSodaFeedState(
+                        state = state,
+                        returnedTrackIds = parsed.tracks.map { it.id },
+                    )
+                }
+            }
             tracks
         }
 
@@ -1147,7 +1151,7 @@ object SodaMusicClient {
             ?: return null
         val id = listOf("id", "uid", "user_id", "user_id_str")
             .map { info.optString(it).trim() }
-            .firstOrNull { Regex("\\d+").matches(it) }
+            .firstOrNull { Regex("\\d+").matches(it) && it != "0" }
             ?: return null
         val nickname = listOf("nickname", "name", "screen_name")
             .map { info.optString(it).trim() }
@@ -1163,13 +1167,13 @@ object SodaMusicClient {
 
     private fun parsePassportAccountSession(raw: String): SodaSession? {
         val root = runCatching { JSONObject(raw) }.getOrNull() ?: return null
-        if (!root.optString("message").equals("success", ignoreCase = true) &&
+        if (!root.optString("message").equals("success", ignoreCase = true) ||
             root.optInt("error_code", 0) != 0
         ) return null
         val data = root.optJSONObject("data") ?: return null
         val id = listOf("user_id_str", "user_id", "uid", "id")
             .map { data.optString(it).trim() }
-            .firstOrNull { Regex("\\d+").matches(it) }
+            .firstOrNull { Regex("\\d+").matches(it) && it != "0" }
             ?: return null
         val nickname = listOf("name", "screen_name", "nickname")
             .map { data.optString(it).trim() }

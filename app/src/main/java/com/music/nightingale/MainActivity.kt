@@ -868,8 +868,10 @@ private fun NightingaleApp(
         if (reorderTarget?.browseId != detail?.browseId) reorderTarget = null
     }
 
+    val isExploreFeedVisible = (route == null && detail == null && selectedTab == TAB_EXPLORE_FEED) ||
+        route == AppRoute.ExploreFeed
     SystemBarIcons(
-        dark = !darkTheme && !showNowPlaying && route != AppRoute.Replay && replayStory == null && !onboardingVisible,
+        dark = !darkTheme && !showNowPlaying && !isExploreFeedVisible && route != AppRoute.Replay && replayStory == null && !onboardingVisible,
     )
 
     val homeState by viewModel.home.collectAsStateWithLifecycle()
@@ -1047,6 +1049,7 @@ private fun NightingaleApp(
     // taken again whenever the record of what's on disk changes.
     val savedDownloads by Downloads.saved.collectAsStateWithLifecycle()
     val localMusicFolderUri by AppSettings.localMusicFolderUri.collectAsStateWithLifecycle()
+    val excludedLocalFolders by AppSettings.excludedLocalFolders.collectAsStateWithLifecycle()
     val filterNonMusicAudio by AppSettings.filterNonMusicAudio.collectAsStateWithLifecycle()
     val webdavUrl by AppSettings.webdavUrl.collectAsStateWithLifecycle()
     val smbHost by AppSettings.smbHost.collectAsStateWithLifecycle()
@@ -1118,7 +1121,7 @@ private fun NightingaleApp(
             viewModel.reloadLocalDetail(openPage.browseId)
         }
     }
-    LaunchedEffect(localMusicFolderUri, filterNonMusicAudio) {
+    LaunchedEffect(localMusicFolderUri, filterNonMusicAudio, excludedLocalFolders) {
         val open = topDetail?.browseId
         if (open == "local:all" || LocalGroups.folderOf(open) == "local:all") {
             viewModel.reloadLocalDetail(open!!)
@@ -2595,7 +2598,7 @@ private fun NightingaleApp(
     // which album or artist page it belongs to. Fill that in while the player
     // is actually up — when the sheet is raised, so playing an album from the
     // mini player still costs nothing.
-    val playerShowing = showNowPlaying
+    val playerShowing = showNowPlaying || isExploreFeedVisible
     var links by remember { mutableStateOf<Song?>(null) }
     LaunchedEffect(player.song?.videoId, playerShowing) {
         links = null
@@ -2632,7 +2635,8 @@ private fun NightingaleApp(
         extraBottomPadding: Dp,
         topHeaderSlot: (@Composable () -> Unit)?,
         onVerticalFeedSwipe: ((Int) -> Unit)?,
-    ) -> Unit = { song, extraBottomPadding, topHeaderSlot, onVerticalFeedSwipe ->
+        exploreCompactDeck: Boolean,
+    ) -> Unit = { song, extraBottomPadding, topHeaderSlot, onVerticalFeedSwipe, exploreCompactDeck ->
         val effectiveSong = optimisticVersionSong?.takeIf {
             it.videoId == convertedAudioId || it.videoId == convertedVideoId || it.videoId == keepVideoId ||
             it.videoId == YtMusicRepository.cachedAudioVersion(song.videoId)?.videoId ||
@@ -2950,10 +2954,11 @@ private fun NightingaleApp(
             extraBottomPadding = extraBottomPadding,
             topHeaderSlot = topHeaderSlot,
             onVerticalFeedSwipe = onVerticalFeedSwipe,
+            exploreCompactDeck = exploreCompactDeck,
         )
     }
     val nowPlaying: @Composable (Song) -> Unit = { song ->
-        renderNowPlaying(song, 0.dp, null, null)
+        renderNowPlaying(song, 0.dp, null, null, false)
     }
 
     // One step back, from anywhere: the page on top of the stack, then a mood
@@ -3309,6 +3314,12 @@ private fun NightingaleApp(
                                         source = QueueSource("探索推荐流", PlaybackSourceType.EXPLORE),
                                     )
                                 },
+                                onAppendToFeedQueue = { moreSongs ->
+                                    val c = controller ?: return@ExploreFeedScreen
+                                    if (moreSongs.isNotEmpty() && !ListenTogether.state.value.inParty) {
+                                        c.addMediaItems(moreSongs.map { it.toMediaItem() })
+                                    }
+                                },
                                 onOpenFeedSourceSettings = {
                                     navigator.push(
                                         AppRoute.SettingsChoice(
@@ -3317,7 +3328,15 @@ private fun NightingaleApp(
                                     )
                                 },
                                 playerContent = { song, topHeader, onSwipe ->
-                                    renderNowPlaying(song, 0.dp, topHeader, onSwipe)
+                                    if (!showNowPlaying) {
+                                        renderNowPlaying(
+                                            song,
+                                            if (useSideNavRail) 0.dp else 88.dp,
+                                            topHeader,
+                                            onSwipe,
+                                            true,
+                                        )
+                                    }
                                 },
                             )
                         } else if (pageRoute is AppRoute.SettingsChoice) {
@@ -3425,6 +3444,9 @@ private fun NightingaleApp(
                                     tabs = if (isDevice) LocalFolderTab.DEVICE else LocalFolderTab.BASIC,
                                     playlists = if (isDevice) offlinePlaylistGroups else emptyList(),
                                     onCreatePlaylist = if (isDevice) ({ creatingOfflinePlaylist = true }) else null,
+                                    excludedFolders = if (isDevice) excludedLocalFolders else emptySet(),
+                                    onExcludeFolder = if (isDevice) ({ path -> AppSettings.excludeLocalFolder(path) }) else null,
+                                    onRestoreFolder = if (isDevice) ({ path -> AppSettings.unexcludeLocalFolder(path) }) else null,
                                 )
                             } else {
                                 null
@@ -3617,6 +3639,12 @@ private fun NightingaleApp(
                                         source = QueueSource("探索推荐流", PlaybackSourceType.EXPLORE),
                                     )
                                 },
+                                onAppendToFeedQueue = { moreSongs ->
+                                    val c = controller ?: return@ExploreFeedScreen
+                                    if (moreSongs.isNotEmpty() && !ListenTogether.state.value.inParty) {
+                                        c.addMediaItems(moreSongs.map { it.toMediaItem() })
+                                    }
+                                },
                                 onOpenFeedSourceSettings = {
                                     navigator.push(
                                         AppRoute.SettingsChoice(
@@ -3625,19 +3653,22 @@ private fun NightingaleApp(
                                     )
                                 },
                                 playerContent = { song, topHeader, onSwipe ->
-                                    val baseDensity = LocalDensity.current
-                                    CompositionLocalProvider(
-                                        LocalDensity provides Density(
-                                            density = baseDensity.density * 0.88f,
-                                            fontScale = baseDensity.fontScale,
-                                        ),
-                                    ) {
-                                        renderNowPlaying(
-                                            song,
-                                            if (useSideNavRail) 0.dp else 88.dp,
-                                            topHeader,
-                                            onSwipe,
-                                        )
+                                    if (!showNowPlaying) {
+                                        val baseDensity = LocalDensity.current
+                                        CompositionLocalProvider(
+                                            LocalDensity provides Density(
+                                                density = baseDensity.density * 0.88f,
+                                                fontScale = baseDensity.fontScale,
+                                            ),
+                                        ) {
+                                            renderNowPlaying(
+                                                song,
+                                                if (useSideNavRail) 0.dp else 88.dp,
+                                                topHeader,
+                                                onSwipe,
+                                                true,
+                                            )
+                                        }
                                     }
                                 },
                             )
@@ -4060,25 +4091,25 @@ private fun NightingaleApp(
                             (header * fadeRamp)).coerceIn(0f, 1f)
                     }
                 }
-                if (reduceDynamicBlur || !glassActive || !progressiveBlur) {
-                    TopFadeScrim(
-                        pageColor = chromePageColor,
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .graphicsLayer { alpha = topFadeAlpha },
-                    )
-                } else {
-                    TopFadeBlur(
-                        hazeState = hazeState,
-                        pageColor = chromePageColor,
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .graphicsLayer { alpha = topFadeAlpha },
-                    )
+                if (!isExploreFeedVisible) {
+                    if (reduceDynamicBlur || !glassActive || !progressiveBlur) {
+                        TopFadeScrim(
+                            pageColor = chromePageColor,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .graphicsLayer { alpha = topFadeAlpha },
+                        )
+                    } else {
+                        TopFadeBlur(
+                            hazeState = hazeState,
+                            pageColor = chromePageColor,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .graphicsLayer { alpha = topFadeAlpha },
+                        )
+                    }
                 }
 
-                val isExploreFeedVisible = (route == null && detail == null && selectedTab == TAB_EXPLORE_FEED) ||
-                    route == AppRoute.ExploreFeed
                 if (!isExploreFeedVisible) {
                 FrostedTopBar(
                     title = when (route) {

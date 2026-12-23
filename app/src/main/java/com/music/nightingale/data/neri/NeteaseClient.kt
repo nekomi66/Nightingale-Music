@@ -189,7 +189,9 @@ object NeteaseClient {
             )
             val weapi = runCatching {
                 postWeApi("https://music.163.com/weapi/cloudsearch/get/web", payload)
-            }.getOrNull()?.takeIf { JSONObject(it).optInt("code", -1) == 200 }
+            }.getOrNull()?.takeIf { body ->
+                runCatching { JSONObject(body).optInt("code", -1) == 200 }.getOrDefault(false)
+            }
             val body = weapi ?: run {
                 // A cancelled search must not walk the fallback ladder; the
                 // blocking call has a short callTimeout, and this stops the
@@ -608,10 +610,9 @@ object NeteaseClient {
         val sampleRateHz = item.optInt("sr", 0)
         val fee = item.optInt("fee", 0)
         val freeTrialObj = item.optJSONObject("freeTrialInfo")
-        val hasFreeTrial = freeTrialObj != null && (
-            freeTrialObj.optLong("end", 0L) > 0L ||
-                freeTrialObj.optLong("start", 0L) >= 0L
-            )
+        val hasFreeTrial = freeTrialObj != null &&
+            freeTrialObj.optLong("end", 0L) > freeTrialObj.optLong("start", 0L) &&
+            freeTrialObj.optLong("end", 0L) > 0L
         val shortTime = when {
             expectedDurationMs >= 75_000L && timeMs in 1L..65_000L && timeMs < (expectedDurationMs * 55L / 100L) -> true
             expectedDurationMs <= 0L && timeMs in 26_000L..36_000L && (fee == 1 || fee == 4) -> true
@@ -696,21 +697,23 @@ object NeteaseClient {
             .header("Cookie", cookieHeader())
             .post(form)
             .build()
-        h1Client.newCall(request).execute().use { resp ->
-            val text = decodeBody(resp)
-            val root = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext -1 to null
-            val code = root.optInt("code", -1)
-            val nick = root.optString("nickname").takeIf { it.isNotBlank() }
-            if (code == 803) {
-                val setCookies = resp.headers("Set-Cookie")
-                    .mapNotNull { it.substringBefore(';').takeIf { pair -> '=' in pair } }
-                    .joinToString("; ")
-                if (setCookies.isNotBlank()) {
-                    NeteaseCookieStore.saveCookieString(setCookies, nick)
+        runCatching {
+            h1Client.newCall(request).execute().use { resp ->
+                val text = decodeBody(resp)
+                val root = runCatching { JSONObject(text) }.getOrNull() ?: return@use -1 to null
+                val code = root.optInt("code", -1)
+                val nick = root.optString("nickname").takeIf { it.isNotBlank() }
+                if (code == 803) {
+                    val setCookies = resp.headers("Set-Cookie")
+                        .mapNotNull { it.substringBefore(';').takeIf { pair -> '=' in pair } }
+                        .joinToString("; ")
+                    if (setCookies.isNotBlank()) {
+                        NeteaseCookieStore.saveCookieString(setCookies, nick)
+                    }
                 }
+                code to nick
             }
-            code to nick
-        }
+        }.getOrElse { -1 to null }
     }
 
     /**

@@ -178,11 +178,19 @@ object ExploreFeedRepository {
     private suspend fun fetchNetease(page: Int, limit: Int): List<ExploreFeedItem> {
         val cfgId = configIdFor(SourceKind.NETEASE, "netease")
         val loggedIn = NeteaseCookieStore.isLoggedIn
+        val cycle = ((page - 1) / 4).coerceAtLeast(0)
+        val fetchWindow = (limit * (cycle + 1)).coerceAtMost(200)
+        fun slicePage(list: List<com.music.nightingale.data.neri.NeteaseTrack>): List<com.music.nightingale.data.neri.NeteaseTrack> {
+            if (list.isEmpty() || cycle == 0) return list.take(limit)
+            val offset = (cycle * limit) % list.size
+            val tail = list.drop(offset)
+            return if (tail.size >= limit) tail.take(limit) else (tail + list.take(limit - tail.size))
+        }
         val (tracks, reason) = when ((page - 1) % 4) {
             0 -> {
-                val list = runCatching { NeteaseClient.getDailyRecommendedSongs(limit = limit) }
+                val list = runCatching { NeteaseClient.getDailyRecommendedSongs(limit = fetchWindow) }
                     .getOrDefault(emptyList())
-                list to if (loggedIn) "网易云 · 每日推荐" else "网易云 · 推荐新音乐"
+                slicePage(list) to if (loggedIn) "网易云 · 每日推荐" else "网易云 · 推荐新音乐"
             }
             1 -> {
                 val fm = if (loggedIn) {
@@ -193,20 +201,20 @@ object ExploreFeedRepository {
                 if (fm.isNotEmpty()) {
                     fm to "网易云 · 私人漫游 FM"
                 } else {
-                    val hot = runCatching { NeteaseClient.getPlaylistTracks(3778678L, limit = limit) }
+                    val hot = runCatching { NeteaseClient.getPlaylistTracks(3778678L, limit = fetchWindow) }
                         .getOrDefault(emptyList())
-                    hot to "网易云 · 热歌推荐"
+                    slicePage(hot) to "网易云 · 热歌推荐"
                 }
             }
             2 -> {
-                val soaring = runCatching { NeteaseClient.getPlaylistTracks(19723756L, limit = limit) }
+                val soaring = runCatching { NeteaseClient.getPlaylistTracks(19723756L, limit = fetchWindow) }
                     .getOrDefault(emptyList())
-                soaring to "网易云 · 飙升发现"
+                slicePage(soaring) to "网易云 · 飙升发现"
             }
             else -> {
-                val fresh = runCatching { NeteaseClient.getPersonalizedNewSongs(limit = limit) }
+                val fresh = runCatching { NeteaseClient.getPersonalizedNewSongs(limit = fetchWindow) }
                     .getOrDefault(emptyList())
-                fresh to "网易云 · 新歌雷达"
+                slicePage(fresh) to "网易云 · 新歌雷达"
             }
         }
         return tracks.map { track ->
@@ -249,12 +257,12 @@ object ExploreFeedRepository {
         source: ExploreFeedSource,
         startPage: Int,
         seenKeys: Set<String>,
-        pageSize: Int = 18,
+        pageSize: Int = 25,
     ): Pair<List<ExploreFeedItem>, Int> {
         var page = startPage.coerceAtLeast(1)
         val collected = ArrayList<ExploreFeedItem>(pageSize)
         val localSeen = HashSet<String>(seenKeys)
-        repeat(2) {
+        repeat(2) { attempt ->
             val batch = fetchBatch(
                 source = source,
                 page = page,
@@ -267,6 +275,11 @@ object ExploreFeedRepository {
                 collected += item
             }
             if (collected.size >= 6) return collected.take(pageSize) to page
+            // If there were no seenKeys to filter out and the first request still returned empty,
+            // the upstream is unreachable/offline — fail fast instead of burning extra timeouts.
+            if (attempt == 0 && batch.isEmpty() && localSeen.isEmpty()) {
+                return emptyList<ExploreFeedItem>() to page
+            }
         }
         if (collected.isNotEmpty()) return collected.take(pageSize) to page
         // If all pages were exhausted against seenKeys, fetch a fresh shuffled batch without old filter.
@@ -286,39 +299,58 @@ object ExploreFeedRepository {
  * and remembers already-heard tracks across refreshes.
  */
 object ExploreFeedSession {
+    private const val MAX_SEEN_KEYS = 500
+    const val AUTO_REFRESH_AT_TRACK = 25
+
     data class State(
         val source: ExploreFeedSource? = null,
         val items: List<ExploreFeedItem> = emptyList(),
         val activeIndex: Int = 0,
         val nextPage: Int = 1,
         val seenKeys: Set<String> = emptySet(),
+        val batchId: Int = 0,
     )
 
     private val _state = kotlinx.coroutines.flow.MutableStateFlow(State())
     val state: kotlinx.coroutines.flow.StateFlow<State> = _state
 
+    private fun trimSeen(keys: Set<String>): Set<String> {
+        if (keys.size <= MAX_SEEN_KEYS) return keys
+        return keys.drop(keys.size - MAX_SEEN_KEYS).toCollection(LinkedHashSet())
+    }
+
     fun update(transform: (State) -> State) {
-        _state.value = transform(_state.value)
+        while (true) {
+            val prev = _state.value
+            val next = transform(prev)
+            val trimmed = if (next.seenKeys.size > MAX_SEEN_KEYS) {
+                next.copy(seenKeys = trimSeen(next.seenKeys))
+            } else {
+                next
+            }
+            if (_state.compareAndSet(prev, trimmed)) return
+        }
     }
 
     fun markHeard(song: Song) {
         val key = ExploreFeedRepository.dedupKey(song.title, song.artist)
-        val cur = _state.value
-        if (key !in cur.seenKeys) {
-            _state.value = cur.copy(seenKeys = cur.seenKeys + key)
+        update { cur ->
+            if (key in cur.seenKeys) cur
+            else cur.copy(seenKeys = cur.seenKeys + key)
         }
     }
 
     fun setActiveIndex(index: Int) {
-        val cur = _state.value
-        if (cur.items.isEmpty()) return
-        val clamped = index.coerceIn(0, cur.items.lastIndex)
-        val song = cur.items[clamped].song
-        val key = ExploreFeedRepository.dedupKey(song.title, song.artist)
-        _state.value = cur.copy(
-            activeIndex = clamped,
-            seenKeys = cur.seenKeys + key,
-        )
+        update { cur ->
+            if (cur.items.isEmpty()) return@update cur
+            val clamped = index.coerceIn(0, cur.items.lastIndex)
+            val song = cur.items[clamped].song
+            val key = ExploreFeedRepository.dedupKey(song.title, song.artist)
+            cur.copy(
+                activeIndex = clamped,
+                seenKeys = cur.seenKeys + key,
+            )
+        }
     }
 
     fun resetForTest() {

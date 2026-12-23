@@ -746,6 +746,9 @@ object AppSettings {
     /** Empty means every MediaStore folder; otherwise this is a persisted SAF tree URI. */
     val localMusicFolderUri = MutableStateFlow("")
 
+    /** Device directory paths manually excluded from Local Music scans. */
+    val excludedLocalFolders = MutableStateFlow<Set<String>>(emptySet())
+
     // ── WebDAV ────────────────────────────────────────────────────────────
 
     /**
@@ -1205,6 +1208,12 @@ object AppSettings {
             ?: LibrarySort.DEFAULT
         detailSongSorts.value = readDetailSongSorts()
         localMusicFolderUri.value = prefs.getString(KEY_LOCAL_MUSIC_FOLDER_URI, "").orEmpty()
+        excludedLocalFolders.value = prefs.getString(KEY_EXCLUDED_LOCAL_FOLDERS, "")
+            .orEmpty()
+            .lineSequence()
+            .map { it.trim().trimEnd('/') }
+            .filter { it.isNotEmpty() }
+            .toCollection(LinkedHashSet())
         webdavUrl.value = prefs.getString(KEY_WEBDAV_URL, "").orEmpty()
         webdavUsername.value = prefs.getString(KEY_WEBDAV_USERNAME, "").orEmpty()
         webdavPassword.value = authStore.webdavPassword.orEmpty()
@@ -2188,6 +2197,26 @@ object AppSettings {
         prefs.edit().putString(KEY_LOCAL_MUSIC_FOLDER_URI, value).apply()
     }
 
+    fun excludeLocalFolder(path: String) {
+        val normalized = path.trim().trimEnd('/')
+        if (normalized.isEmpty()) return
+        val next = LinkedHashSet(excludedLocalFolders.value).apply { add(normalized) }
+        excludedLocalFolders.value = next
+        prefs.edit().putString(KEY_EXCLUDED_LOCAL_FOLDERS, next.joinToString("\n")).apply()
+    }
+
+    fun unexcludeLocalFolder(path: String) {
+        val normalized = path.trim().trimEnd('/')
+        val next = LinkedHashSet(excludedLocalFolders.value).apply { remove(normalized) }
+        excludedLocalFolders.value = next
+        prefs.edit().putString(KEY_EXCLUDED_LOCAL_FOLDERS, next.joinToString("\n")).apply()
+    }
+
+    fun clearExcludedLocalFolders() {
+        excludedLocalFolders.value = emptySet()
+        prefs.edit().remove(KEY_EXCLUDED_LOCAL_FOLDERS).apply()
+    }
+
     fun setWebDavUrl(value: String) {
         val normalized = value.trim().trimEnd('/')
         webdavUrl.value = normalized
@@ -2541,6 +2570,7 @@ object AppSettings {
     private const val KEY_LOCAL_MUSIC_VIEW_TYPE = "local_music_view_type"
     private const val KEY_DOWNLOADED_MUSIC_VIEW_TYPE = "downloaded_music_view_type"
     private const val KEY_LOCAL_MUSIC_FOLDER_URI = "local_music_folder_uri"
+    private const val KEY_EXCLUDED_LOCAL_FOLDERS = "excluded_local_folders"
     private const val KEY_WEBDAV_URL = "webdav_url"
     private const val KEY_WEBDAV_USERNAME = "webdav_username"
     private const val KEY_SMB_HOST = "smb_host"

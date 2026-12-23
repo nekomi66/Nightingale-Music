@@ -984,10 +984,18 @@ fun NowPlayingScreen(
     topHeaderSlot: (@Composable () -> Unit)? = null,
     /** Optional vertical swipe handler (+1 next / -1 previous) when embedded in a vertical recommendation feed. */
     onVerticalFeedSwipe: ((Int) -> Unit)? = null,
+    /**
+     * Explore-tab-only compact lower deck: hides the bottom action row (lyrics/output/queue)
+     * ONLY while on the main Explore card (`!lyricsOpen && !queueOpen`) so upper controls shift
+     * cleanly downward above the bottom navigation bar. Never affects the Lyrics page, Queue
+     * page, or the normal modal NowPlayingScreen.
+     */
+    exploreCompactDeck: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
     val haptics = rememberHaptics()
+    val currentVerticalFeedSwipe by rememberUpdatedState(onVerticalFeedSwipe)
 
     // Remote tracks whose art lives inside the file resolve it here, once —
     // every surface below reads the same value rather than each triggering
@@ -3258,7 +3266,7 @@ fun NowPlayingScreen(
                             // half second lying across a list the finger was already
                             // scrolling.
                             .onGloballyPositioned { dismissBandSpace = it }
-                            .pointerInput(showAudioPipeline, showCast, panelScrolling, onVerticalFeedSwipe) {
+                            .pointerInput(showAudioPipeline, showCast, panelScrolling, onVerticalFeedSwipe != null) {
                                 if (showAudioPipeline || showCast || panelScrolling) return@pointerInput
                                 awaitEachGesture {
                                     // Unconsumed on purpose, as the blanket version was:
@@ -3274,7 +3282,8 @@ fun NowPlayingScreen(
                                     // never mind where the sleeve is in between.
                                     val panelUp = queueOpen || lyricsOpen ||
                                         queueSlide.floatValue > 0.01f
-                                    if (onVerticalFeedSwipe != null && !panelUp) {
+                                    val verticalSwipe = currentVerticalFeedSwipe
+                                    if (verticalSwipe != null && !panelUp) {
                                         if (down.isConsumed) return@awaitEachGesture
                                         var totalY = 0f
                                         val drag = awaitVerticalTouchSlopOrCancellation(down.id) { change, over ->
@@ -3288,9 +3297,9 @@ fun NowPlayingScreen(
                                             }
                                             val thresholdPx = 64.dp.toPx()
                                             if (totalY <= -thresholdPx) {
-                                                onVerticalFeedSwipe(1)
+                                                verticalSwipe(1)
                                             } else if (totalY >= thresholdPx) {
-                                                onVerticalFeedSwipe(-1)
+                                                verticalSwipe(-1)
                                             }
                                         }
                                         return@awaitEachGesture
@@ -4731,8 +4740,13 @@ fun NowPlayingScreen(
                         Spacer(Modifier.height(run / 2 + lift))
                     }
 
-                    playerActions()
-                    Spacer(Modifier.height(18.dp))
+                    val hideExploreBottomActions = exploreCompactDeck && !lyricsOpen && !queueOpen
+                    if (!hideExploreBottomActions) {
+                        playerActions()
+                        Spacer(Modifier.height(18.dp))
+                    } else {
+                        Spacer(Modifier.height(8.dp))
+                    }
                     }
                     }
                     }

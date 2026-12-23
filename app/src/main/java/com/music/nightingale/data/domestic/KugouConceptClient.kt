@@ -830,10 +830,10 @@ object KugouConceptClient {
             val collected = ArrayList<KugouTrack>()
             val seen = HashSet<String>()
             var firstOutcome: KugouResult<List<KugouTrack>>? = null
+            val pageSize = 100
             for (page in 1..maxPages) {
                 if (collected.size >= targetLimit) break
                 currentCoroutineContext().ensureActive()
-                val pageSize = minOf(100, targetLimit - collected.size)
                 val result = executeGatewayResult(
                     path = "/v4/get_list_all_file_v3",
                     method = "POST",
@@ -861,7 +861,7 @@ object KugouConceptClient {
                         if (collected.size >= targetLimit) break
                     }
                 }
-                if (added == 0 || pageTracks.size < pageSize) break
+                if (added == 0) break
             }
             v3Outcome = if (collected.isNotEmpty()) KugouResult.Success(collected) else firstOutcome
             val succeeded = v3Outcome
@@ -875,10 +875,10 @@ object KugouConceptClient {
             val collected = ArrayList<KugouTrack>()
             val seen = HashSet<String>()
             var firstOutcome: KugouResult<List<KugouTrack>>? = null
+            val pageSize = 100
             for (page in 1..maxPages) {
                 if (collected.size >= targetLimit) break
                 currentCoroutineContext().ensureActive()
-                val pageSize = minOf(100, targetLimit - collected.size)
                 val legacyResult = executeGatewayResult(
                     path = "/v4/get_list_all_file",
                     method = "POST",
@@ -905,7 +905,7 @@ object KugouConceptClient {
                         if (collected.size >= targetLimit) break
                     }
                 }
-                if (added == 0 || legacyTracks.size < pageSize) break
+                if (added == 0) break
             }
             val legacyOutcome = if (collected.isNotEmpty()) KugouResult.Success(collected) else firstOutcome
             if (legacyOutcome is KugouResult.Success) return@withContext legacyOutcome

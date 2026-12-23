@@ -94,6 +94,10 @@ object LocalGroups {
 
     fun isDirectory(browseId: String?): Boolean = parse(browseId)?.kind == FOLDER
 
+    /** The full directory path for a folder grouping [browseId], or null otherwise. */
+    fun directoryPathOf(browseId: String?): String? =
+        parse(browseId)?.takeIf { it.kind == FOLDER }?.name
+
     /** The rows of [folderSongs] the grouping [browseId] names, in the order its page lists them. */
     fun songsOf(browseId: String, folderSongs: List<Song>): List<Song> {
         val group = parse(browseId) ?: return emptyList()

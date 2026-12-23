@@ -954,12 +954,18 @@ object TrackMatcher {
         "cover", "demo", "reprise", "remake", "rework", "extended", "edit",
         "version", "mix", "dub", "vip", "session", "sessions",
         "sped", "slowed", "reverb", "nightcore", "lofi", "orchestral", "symphonic",
+        // Arrangement / solo-instrument takes (e.g. "piano rearrange", "guitar ver",
+        // "music box") must never replace the original vocal recording.
+        "piano", "rearrange", "arrange", "arrangement", "arranged", "arr",
+        "guitar", "violin", "cello", "orchestra", "musicbox", "bgm", "offvocal",
         "part", "pt", "chapter",
         // Non-Latin spellings of the same takes. Without these a `カバー` or
         // `カラオケ` row carries no version marker and scores as the original.
         "カバー", "カラオケ", "リミックス", "ライブ", "アコースティック",
         "インスト", "バージョン", "歌ってみた", "踊ってみた", "弾いてみた",
-        "翻唱", "现场", "混音",
+        "ピアノ", "アレンジ", "ギター", "オルゴール",
+        "翻唱", "现场", "混音", "钢琴", "吉他", "小提琴", "改编", "编曲",
+        "八音盒", "纯音乐", "伴奏", "钢琴版", "吉他版", "改编版",
         "커버", "라이브", "리믹스",
     )
 

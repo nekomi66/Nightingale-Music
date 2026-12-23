@@ -310,7 +310,7 @@ fun DomesticWebLoginDialog(
                 kgTok.isNotBlank() && kgUid.isNotBlank() && kgUid != "0"
         }
         if (!matched && !force) return
-        if (!force && (platform == DomesticLoginPlatform.SODA || platform == DomesticLoginPlatform.KUGOU)) {
+        if (!force) {
             val current = marker(merged)
             if (current.isEmpty() || (baseline.isNotEmpty() && current == baseline)) return
         }
@@ -565,7 +565,7 @@ fun DomesticWebLoginDialog(
 
     fun submitPasted() {
         if (checking) return
-        val raw = pasteText.trim()
+        val raw = normalizePastedCookieHeader(pasteText.trim())
         if (raw.isEmpty()) {
             status = "请先粘贴 Cookie 内容"
             return
@@ -595,7 +595,7 @@ fun DomesticWebLoginDialog(
                         finish("Bilibili 登录成功 · $nick")
                     }
                     DomesticLoginPlatform.SODA -> {
-                        val cleanedSoda = normalizePastedCookieHeader(merged)
+                        val cleanedSoda = merged
                         if (!sodaHasSessionCookie(cleanedSoda)) {
                             status = "未找到 sessionid / sid_tt / sid_guard，请粘贴完整登录 Cookie"
                             return@launch

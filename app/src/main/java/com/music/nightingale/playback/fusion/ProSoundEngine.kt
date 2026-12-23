@@ -301,6 +301,8 @@ class ProSoundFloatStage(
     private fun onePoleCoeff(cutoffHz: Double, sr: Float): Float =
         (1.0 - exp(-2.0 * PI * cutoffHz / sr.toDouble())).toFloat().coerceIn(0.0005f, 0.99f)
 
+    private var wasBypassed = true
+
     override fun process(block: AudioBlock) {
         val frames = block.frameCount
         if (frames <= 0) return
@@ -308,11 +310,19 @@ class ProSoundFloatStage(
         val cfg = ProSoundBus.config.value
         val active = cfg.isActive
         val observe = isAudible() && ProSoundBus.hasTelemetryObservers
-        // True zero-CPU bypass when Pro Sound is OFF and nobody is observing live telemetry.
-        if (!active && smoothWet <= 0.001f && !observe) return
-
         val stride = block.channelCount.coerceAtLeast(1)
-        val stereo = stride >= 2
+        // True zero-CPU bypass when Pro Sound is OFF and nobody is observing live telemetry,
+        // or when multichannel (>2ch) stream would suffer L/R-only balance skew.
+        if ((!active && smoothWet <= 0.001f && !observe) || stride > 2) {
+            wasBypassed = true
+            return
+        }
+        if (wasBypassed && active) {
+            flush()
+            wasBypassed = false
+        }
+
+        val stereo = stride == 2
         val samples = block.samples
         val targetWet = if (active) 1f else 0f
 
@@ -327,15 +337,17 @@ class ProSoundFloatStage(
         val effBass = cfg.bassPunch * if (cfg.smartAutoControl) adaptiveBass else 1f
         val effAir = cfg.masterAir * if (cfg.smartAutoControl) adaptiveAir else 1f
         val effVocal = cfg.vocalClarity
-        val effSurround = cfg.surroundImmersion * if (cfg.smartAutoControl) adaptiveSpatial else 1f
+        val effSurround = if (stereo) cfg.surroundImmersion * if (cfg.smartAutoControl) adaptiveSpatial else 1f else 0f
         val effTube = cfg.tubeWarmth
 
         var idx = 0
         for (f in 0 until frames) {
             smoothWet += (targetWet - smoothWet) * 0.003f
 
-            val inL = samples[idx]
-            val inR = if (stereo) samples[idx + 1] else inL
+            val rawL = samples[idx]
+            val inL = if (rawL.isFinite()) rawL else 0f
+            val rawR = if (stereo) samples[idx + 1] else inL
+            val inR = if (rawR.isFinite()) rawR else 0f
 
             // Unity-sum 5-band decomposition:
             // sub (<115Hz) + lowMid (115..2.8kHz) + pres (2.8..6.5kHz) + upper (6.5..10.5kHz) + air (>10.5kHz) == in
@@ -462,9 +474,17 @@ class ProSoundFloatStage(
                     outR *= comp
                 }
 
-                samples[idx] = (inL * (1f - smoothWet) + outL * smoothWet).coerceIn(-0.99f, 0.99f)
-                if (stereo) {
-                    samples[idx + 1] = (inR * (1f - smoothWet) + outR * smoothWet).coerceIn(-0.99f, 0.99f)
+                val mixedL = inL * (1f - smoothWet) + outL * smoothWet
+                val mixedR = inR * (1f - smoothWet) + outR * smoothWet
+                if (!mixedL.isFinite() || !mixedR.isFinite()) {
+                    flush()
+                    samples[idx] = inL.coerceIn(-0.99f, 0.99f)
+                    if (stereo) samples[idx + 1] = inR.coerceIn(-0.99f, 0.99f)
+                } else {
+                    samples[idx] = mixedL.coerceIn(-0.99f, 0.99f)
+                    if (stereo) {
+                        samples[idx + 1] = mixedR.coerceIn(-0.99f, 0.99f)
+                    }
                 }
             }
 
@@ -484,25 +504,32 @@ class ProSoundFloatStage(
         val lufs = (20.0 * log10(rms.toDouble()) - 0.691).toFloat().coerceIn(-60f, 0f)
         val crest = (20.0 * log10((accPeak.coerceAtLeast(rms) / rms).toDouble())).toFloat().coerceIn(0f, 24f)
 
-        // Intelligent adaptive scaling targets
-        val targetSpatial = when {
-            corr < 0.25f -> 0.58f // Already ultra-wide mix: rein in widening to preserve phase coherence
-            corr > 0.85f -> 1.18f // Narrow/mono-heavy mix: gently expand soundstage
-            else -> 1.0f
+        // Intelligent adaptive scaling targets — hold neutral during silence/transitions
+        // so quiet gaps never drive bass/air boost to max or collapse stereo width.
+        if (lufs >= -48f) {
+            val targetSpatial = when {
+                corr < 0.25f -> 0.58f // Already ultra-wide mix: rein in widening to preserve phase coherence
+                corr > 0.85f -> 1.18f // Narrow/mono-heavy mix: gently expand soundstage
+                else -> 1.0f
+            }
+            val targetBass = when {
+                bassRatio > 0.52f -> 0.65f // Bass-heavy EDM/hip-hop: prevent boominess
+                bassRatio < 0.18f -> 1.25f // Thin/bright recording: warm up low end
+                else -> 1.0f
+            }
+            val targetAir = when {
+                airRatio > 0.55f -> 0.62f // Already bright/sibilant: avoid harshness
+                airRatio < 0.20f -> 1.28f // Dark/muffled master: restore studio air & shimmer
+                else -> 1.0f
+            }
+            adaptiveSpatial += (targetSpatial - adaptiveSpatial) * 0.25f
+            adaptiveBass += (targetBass - adaptiveBass) * 0.25f
+            adaptiveAir += (targetAir - adaptiveAir) * 0.25f
+        } else {
+            adaptiveSpatial += (1.0f - adaptiveSpatial) * 0.15f
+            adaptiveBass += (1.0f - adaptiveBass) * 0.15f
+            adaptiveAir += (1.0f - adaptiveAir) * 0.15f
         }
-        val targetBass = when {
-            bassRatio > 0.52f -> 0.65f // Bass-heavy EDM/hip-hop: prevent boominess
-            bassRatio < 0.18f -> 1.25f // Thin/bright recording: warm up low end
-            else -> 1.0f
-        }
-        val targetAir = when {
-            airRatio > 0.55f -> 0.62f // Already bright/sibilant: avoid harshness
-            airRatio < 0.20f -> 1.28f // Dark/muffled master: restore studio air & shimmer
-            else -> 1.0f
-        }
-        adaptiveSpatial += (targetSpatial - adaptiveSpatial) * 0.25f
-        adaptiveBass += (targetBass - adaptiveBass) * 0.25f
-        adaptiveAir += (targetAir - adaptiveAir) * 0.25f
 
         if (observe) {
             val scene = when {

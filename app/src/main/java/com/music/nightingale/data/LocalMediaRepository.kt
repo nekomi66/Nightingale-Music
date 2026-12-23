@@ -253,6 +253,7 @@ object LocalMediaRepository {
                 // Parsed once for the scan rather than once per row.
                 val treeUri = AppSettings.localMusicFolderUri.value
                 val chosen = if (treeUri.isBlank()) null else selectedFolder(treeUri)
+                val excludedFolders = AppSettings.excludedLocalFolders.value
                 while (cursor.moveToNext()) {
                     val displayName = cursor.getString(columns.displayName).orEmpty()
                     val durationMs = cursor.getLong(columns.duration)
@@ -260,6 +261,7 @@ object LocalMediaRepository {
 
                     if (filterNonMusic && !isEligibleLocalMusic(durationMs, displayName, path)) continue
                     if (!com.music.nightingale.data.booming.BoomingLocalFilter.permits(path, durationMs)) continue
+                    if (excludedFolders.isNotEmpty() && isExcludedFolder(path, excludedFolders)) continue
                     if (treeUri.isNotBlank() && !isInFolder(path, chosen)) continue
 
                     songs.add(columns.song(cursor, videoIdByUri))
@@ -606,6 +608,20 @@ object LocalMediaRepository {
     internal fun trackNumberFromTag(raw: String?): Int? {
         val head = raw?.substringBefore('/')?.trim() ?: return null
         return head.toIntOrNull()?.takeIf { it in 1..999 }
+    }
+
+    internal fun isExcludedFolder(filePath: String?, excludedFolders: Set<String>): Boolean {
+        if (filePath.isNullOrBlank() || excludedFolders.isEmpty()) return false
+        val normalizedFile = filePath.replace('\\', '/')
+        val parentDir = normalizedFile.substringBeforeLast('/', "").trimEnd('/')
+        if (parentDir.isEmpty()) return false
+        return excludedFolders.any { raw ->
+            val folder = raw.replace('\\', '/').trim().trimEnd('/')
+            folder.isNotEmpty() && (
+                parentDir.equals(folder, ignoreCase = true) ||
+                    parentDir.startsWith("$folder/", ignoreCase = true)
+                )
+        }
     }
 
     private fun formatDuration(ms: Long): String {
