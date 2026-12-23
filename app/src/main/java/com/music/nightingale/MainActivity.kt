@@ -3625,12 +3625,20 @@ private fun NightingaleApp(
                                     )
                                 },
                                 playerContent = { song, topHeader, onSwipe ->
-                                    renderNowPlaying(
-                                        song,
-                                        if (useSideNavRail) 0.dp else 84.dp,
-                                        topHeader,
-                                        onSwipe,
-                                    )
+                                    val baseDensity = LocalDensity.current
+                                    CompositionLocalProvider(
+                                        LocalDensity provides Density(
+                                            density = baseDensity.density * 0.88f,
+                                            fontScale = baseDensity.fontScale,
+                                        ),
+                                    ) {
+                                        renderNowPlaying(
+                                            song,
+                                            if (useSideNavRail) 0.dp else 88.dp,
+                                            topHeader,
+                                            onSwipe,
+                                        )
+                                    }
                                 },
                             )
                             TAB_HOME -> HomeScreen(
