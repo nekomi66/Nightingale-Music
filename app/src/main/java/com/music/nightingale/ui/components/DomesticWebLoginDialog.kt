@@ -1,9 +1,12 @@
 package com.music.nightingale.ui.components
 
 import android.annotation.SuppressLint
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
@@ -893,20 +896,23 @@ fun DomesticWebLoginDialog(
                                 factory = { ctx ->
                                     CookieManager.getInstance().setAcceptCookie(true)
                                     WebView(ctx).apply {
+                                        layoutParams = ViewGroup.LayoutParams(
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                        )
                                         webViewRef?.destroy()
                                         webViewRef = this
                                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                                         settings.javaScriptEnabled = true
                                         settings.javaScriptCanOpenWindowsAutomatically = true
                                         settings.domStorageEnabled = true
+                                        settings.databaseEnabled = true
+                                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                                         settings.setSupportZoom(true)
                                         settings.builtInZoomControls = true
                                         settings.displayZoomControls = false
                                         settings.useWideViewPort = true
                                         settings.loadWithOverviewMode = true
-                                        if (platform.useDesktopUa) {
-                                            setInitialScale(1)
-                                        }
                                         isHorizontalScrollBarEnabled = true
                                         isVerticalScrollBarEnabled = true
                                         settings.userAgentString = if (platform.useDesktopUa) DESKTOP_UA else MOBILE_UA
@@ -928,8 +934,38 @@ fun DomesticWebLoginDialog(
                                                 return true
                                             }
 
+                                            override fun onReceivedError(
+                                                view: WebView?,
+                                                request: WebResourceRequest?,
+                                                error: WebResourceError?,
+                                            ) {
+                                                if (request?.isForMainFrame == true) {
+                                                    status = "网页加载失败（${error?.description ?: "网络异常"}），可重试或改用扫码/Cookie登录"
+                                                }
+                                            }
+
                                             override fun onPageFinished(view: WebView?, url: String?) {
                                                 if (!url.isNullOrBlank()) currentUrl = url
+                                                // Unlock pinch-to-zoom and fit desktop login pages (e.g. Soda/Kugou)
+                                                // into phone width without using setInitialScale(1), which shrinks
+                                                // modern Chromium WebView to 1% and renders a blank white screen.
+                                                if (view != null) {
+                                                    val viewportContent = if (platform.useDesktopUa) {
+                                                        val density = view.resources.displayMetrics.density.coerceAtLeast(1f)
+                                                        val widthDp = if (view.width > 0) view.width / density else 390f
+                                                        val fitScale = (widthDp / 1280f).coerceIn(0.25f, 1.0f)
+                                                        val scaleStr = "%.3f".format(java.util.Locale.US, fitScale)
+                                                        "width=1280, initial-scale=$scaleStr, minimum-scale=0.2, maximum-scale=4.0, user-scalable=yes"
+                                                    } else {
+                                                        "width=device-width, initial-scale=1.0, minimum-scale=0.5, maximum-scale=4.0, user-scalable=yes"
+                                                    }
+                                                    view.evaluateJavascript(
+                                                        "(function(){try{var m=document.querySelector('meta[name=viewport]');" +
+                                                            "if(!m&&document.head){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}" +
+                                                            "if(m){m.setAttribute('content','$viewportContent');}}catch(e){}})();",
+                                                        null,
+                                                    )
+                                                }
                                                 // Do not inject click/navigation scripts here:
                                                 // repeatedly clicking Kugou's login button reloaded
                                                 // the page in a loop. Only observe cookies.
