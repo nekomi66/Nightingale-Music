@@ -5,6 +5,17 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      target:
+        description: 'Build target (all, linux, windows, android)'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - linux
+          - windows
+          - android
 
 permissions:
   contents: write
@@ -163,6 +174,7 @@ jobs:
   build-linux:
     name: Build & Release Linux Installers (.deb, .pkg.tar.zst & .AppImage)
     needs: [prepare-release]
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'linux'
     runs-on: ubuntu-latest
 
     steps:
