@@ -7307,7 +7307,44 @@ class PlaybackService : MediaLibraryService() {
         }
 
         warm(upcomingSongs)
+
+        // UX Polish: Also pre-warm the immediate next track's cover artwork (Coil cache)
+        // and synced lyrics (LyricsRepository cache) so switching tracks displays the
+        // cover, ambient palette, audio, and synced lyrics instantaneously.
+        val nextSong = upcomingSongs.firstOrNull()
+        nextUxPrefetchJob?.cancel()
+        nextUxPrefetchJob = nextSong?.let { song ->
+            scope.launch(Dispatchers.IO) {
+                delay(1_200L)
+                val artUrl = song.thumbnailUrl?.takeIf { it.isNotBlank() }
+                if (artUrl != null) {
+                    runCatching {
+                        val req = coil3.request.ImageRequest.Builder(this@PlaybackService)
+                            .data(artUrl)
+                            .build()
+                        coil3.SingletonImageLoader.get(this@PlaybackService).enqueue(req)
+                    }
+                }
+                if (AppSettings.syncedLyrics.value && song.localUri == null) {
+                    runCatching {
+                        kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                            LyricsRepository.lyrics(
+                                videoId = song.videoId,
+                                title = song.title,
+                                artist = song.artist,
+                                durationMs = (TrackMatcher.secondsOf(song.durationText) ?: 0) * 1_000L,
+                                album = song.albumName,
+                                sources = AppSettings.lyricsSources.value,
+                                order = AppSettings.lyricsSourceOrder.value,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
+
+    private var nextUxPrefetchJob: Job? = null
 
     /** Audio-version lookups running for the music-only setting, by video id. */
     private val musicOnlyLookups = HashMap<String, Job>()
@@ -7567,6 +7604,8 @@ class PlaybackService : MediaLibraryService() {
     /** Stops both rendition selection and byte read-ahead, and makes resume retry. */
     private fun cancelPrefetch() {
         preferredPrefetchRequest = null
+        nextUxPrefetchJob?.cancel()
+        nextUxPrefetchJob = null
         AudioCache.cancel()
     }
 

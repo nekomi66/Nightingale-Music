@@ -119,9 +119,9 @@ internal fun AndroidLyricsShareSheet(
         clips = clips + runCatching { CanvasRepository.shareClipsFor(request.song) }.getOrDefault(emptyMap())
     }
     var background by remember(request) { mutableStateOf(ShareBackground.GRADIENT) }
+    val shareStyle = background.style
     // Video — the song, the words sweeping with it, on the gradient or a
-    // Canvas — or Image: the still card, every line lit white. Image has no
-    // background choice; the clip only exists in motion.
+    // Canvas — or Image: the still card, every line lit white.
     var asVideo by remember(request) { mutableStateOf(true) }
     val clip = background.source?.takeIf { asVideo }?.let(clips::get)?.let { found ->
         // A story is 9:16: the 3:4 rendition crops to it with less thrown away.
@@ -141,13 +141,20 @@ internal fun AndroidLyricsShareSheet(
     // preview runs it on the song's own clock, so what is shared is what was
     // seen. [image] is the still card, for the frame's shape and for a PNG.
     var painter by remember(request) { mutableStateOf<LyricsCardPainter?>(null) }
-    LaunchedEffect(request, story, showLogo, background, asVideo) {
+    LaunchedEffect(request, story, showLogo, background, asVideo, clip) {
         image = null
         painter = null
         failed = false
         saved = false
         runCatching {
-            val paint = lyricsCardPainter(context, request, story, showLogo, transparent = clip != null)
+            val paint = lyricsCardPainter(
+                context = context,
+                card = request,
+                story = story,
+                showLogo = showLogo,
+                transparent = clip != null,
+                style = shareStyle,
+            )
             image = withContext(Dispatchers.Default) { paint.render(null) }
             painter = paint
         }.onFailure { failed = true }
@@ -157,14 +164,21 @@ internal fun AndroidLyricsShareSheet(
     var exporting by remember(request) { mutableStateOf(false) }
     var exported by remember(request) { mutableStateOf<Pair<Any, File>?>(null) }
     suspend fun videoFile(): File? {
-        val look = listOf(clip, story, showLogo)
+        val look = listOf(clip, shareStyle, story, showLogo)
         exported?.takeIf { it.first == look && it.second.exists() }?.let { return it.second }
         exporting = true
         return try {
-            // The export lays its own background — the clip, or the backdrop —
+            // The export lays its own background — the clip, or the styled backdrop —
             // so the card it is handed is always the bare one.
-            val overlay = lyricsCardPainter(context, request, story, showLogo, transparent = true)
-            exportLyricsVideo(context, request, clip, overlay, portrait = story)
+            val overlay = lyricsCardPainter(
+                context = context,
+                card = request,
+                story = story,
+                showLogo = showLogo,
+                transparent = true,
+                style = shareStyle,
+            )
+            exportLyricsVideo(context, request, clip, overlay, portrait = story, style = shareStyle)
                 ?.also { exported = look to it }
         } finally {
             exporting = false
@@ -206,21 +220,20 @@ internal fun AndroidLyricsShareSheet(
                 disabled = if (videoPossible) emptySet() else setOf(0),
             )
 
-            if (asVideo && videoPossible) {
-                // Apple and Spotify are always shown, greyed out when the song
-                // has none; the other providers' clip only when there is one.
-                val choices = ShareBackground.entries.filter {
-                    it != ShareBackground.OTHER || CanvasSource.OTHER in clips
-                }
-                SegmentedControl(
-                    options = choices.map { stringResource(it.label) },
-                    selectedIndex = choices.indexOf(background).coerceAtLeast(0),
-                    onSelect = { background = choices[it] },
-                    disabled = choices.withIndex()
-                        .filter { (_, choice) -> choice.source != null && choice.source !in clips }
-                        .mapTo(HashSet()) { it.index },
-                )
+            // Gradient, Apple 风格, and Spotify 风格 are ALWAYS clickable and shareable
+            // (using dynamic cover clip when present, or styled card/backdrop otherwise).
+            val choices = ShareBackground.entries.filter {
+                it != ShareBackground.OTHER || (asVideo && CanvasSource.OTHER in clips)
             }
+            val selectedStyleIndex = choices.indexOf(background).coerceAtLeast(0)
+            SegmentedControl(
+                options = choices.map { stringResource(it.label) },
+                selectedIndex = selectedStyleIndex,
+                onSelect = {
+                    haptics.play(Haptic.Tap)
+                    background = choices[it]
+                },
+            )
 
             val bitmap = image
             // The card is only as tall as its lines, so the frame follows it:
@@ -403,13 +416,17 @@ private const val LYRICS_FILE_NAME = "lyrics.png"
  * What the card sits on: the player's gradient, or one of the song's animated
  * covers — which turns Save and Share into a video.
  */
-private enum class ShareBackground(@param:StringRes val label: Int, val source: CanvasSource?) {
-    GRADIENT(R.string.lyrics_share_gradient, null),
-    APPLE(R.string.lyrics_share_apple_canvas, CanvasSource.APPLE),
-    SPOTIFY(R.string.lyrics_share_spotify_canvas, CanvasSource.SPOTIFY),
+private enum class ShareBackground(
+    @param:StringRes val label: Int,
+    val source: CanvasSource?,
+    val style: LyricsShareStyle,
+) {
+    GRADIENT(R.string.lyrics_share_gradient, null, LyricsShareStyle.GRADIENT),
+    APPLE(R.string.lyrics_share_apple_canvas, CanvasSource.APPLE, LyricsShareStyle.APPLE),
+    SPOTIFY(R.string.lyrics_share_spotify_canvas, CanvasSource.SPOTIFY, LyricsShareStyle.SPOTIFY),
 
     /** The player's clip when it came from Tidal or the community index: offered only then. */
-    OTHER(R.string.lyrics_share_canvas, CanvasSource.OTHER),
+    OTHER(R.string.lyrics_share_canvas, CanvasSource.OTHER, LyricsShareStyle.GRADIENT),
 }
 
 /** Over the preview while the video is being made. */

@@ -137,6 +137,7 @@ internal suspend fun exportLyricsVideo(
     painter: LyricsCardPainter,
     /** A story: Apple's 3:4 rendition crops to 9:16 with less lost than its square one. */
     portrait: Boolean,
+    style: LyricsShareStyle = LyricsShareStyle.GRADIENT,
 ): File? {
     val folder = File(context.cacheDir, SHARE_FOLDER).apply { mkdirs() }
     val out = File(folder, VIDEO_FILE_NAME)
@@ -147,22 +148,20 @@ internal suspend fun exportLyricsVideo(
     val overlay = SyncedOverlay(painter, timeline, width, height)
     val lengthMs = timeline?.durationMs ?: MIN_LENGTH_MS
 
-    // The still backdrop, as an image the export can hold for the video's length.
-    val backdrop = if (clip == null) {
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val file = File(folder, BACKDROP_FILE_NAME)
-                val picture = renderLyricsShareBackdrop(request, height)
-                file.outputStream().use { picture.compress(Bitmap.CompressFormat.PNG, 100, it) }
-                file
-            }.getOrNull()
-        } ?: return null
-    } else {
-        null
+    // Always able to generate the styled still backdrop — used directly when no
+    // animated clip exists, and as a guaranteed fallback if a remote clip URL fails.
+    suspend fun ensureStillBackdrop(): File? = withContext(Dispatchers.IO) {
+        runCatching {
+            val file = File(folder, BACKDROP_FILE_NAME)
+            val picture = renderLyricsShareBackdrop(request, height, style)
+            file.outputStream().use { picture.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            file
+        }.getOrNull()
     }
+
     val urls = clip?.let {
         listOfNotNull(it.portraitUrl.takeIf { portrait }, it.url, it.fallbackUrl).distinct()
-    }
+    }.orEmpty()
 
     // Resolve domestic/local/downloaded audio into a fast-seekable local file so
     // Media3 Transformer cleanly cuts single or multi-segment lyric clips with sound.
@@ -173,22 +172,25 @@ internal suspend fun exportLyricsVideo(
         null
     }
 
+    suspend fun attemptStill(withAudio: Boolean): Boolean {
+        val audio = if (withAudio) opus ?: return false else null
+        val backdrop = ensureStillBackdrop() ?: return false
+        val still = EditedMediaItem.Builder(
+            MediaItem.Builder()
+                .setUri(Uri.fromFile(backdrop))
+                .setMimeType(MimeTypes.IMAGE_PNG)
+                .setImageDurationMs(lengthMs)
+                .build(),
+        )
+            .setFrameRate(FRAME_RATE)
+            .setEffects(Effects(emptyList(), listOf(fit(width, height))))
+            .build()
+        return transform(context, EditedMediaItemSequence.Builder(still).build(), audio, overlay, out)
+    }
+
     suspend fun attempt(withAudio: Boolean): Boolean {
         val audio = if (withAudio) opus ?: return false else null
-        if (backdrop != null) {
-            val still = EditedMediaItem.Builder(
-                MediaItem.Builder()
-                    .setUri(Uri.fromFile(backdrop))
-                    .setMimeType(MimeTypes.IMAGE_PNG)
-                    .setImageDurationMs(lengthMs)
-                    .build(),
-            )
-                .setFrameRate(FRAME_RATE)
-                .setEffects(Effects(emptyList(), listOf(fit(width, height))))
-                .build()
-            return transform(context, EditedMediaItemSequence.Builder(still).build(), audio, overlay, out)
-        }
-        for (url in urls.orEmpty()) {
+        for (url in urls) {
             val item = EditedMediaItem.Builder(MediaItem.fromUri(url))
                 .setRemoveAudio(true)
                 .setEffects(clipEffects(width, height))
@@ -203,7 +205,7 @@ internal suspend fun exportLyricsVideo(
             }
             if (transform(context, video, audio, overlay, out)) return true
         }
-        return false
+        return attemptStill(withAudio)
     }
 
     if (opus != null && attempt(withAudio = true)) return out

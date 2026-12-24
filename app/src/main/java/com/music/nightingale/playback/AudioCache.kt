@@ -1439,54 +1439,70 @@ object AudioCache {
         job?.cancel()
         sourceJob?.cancel()
         sourceGeneration++
-        // Source-backed tracks were deliberately excluded from the YouTube
-        // read-ahead above, but that left them with *no* read-ahead at all:
-        // every next track waited for a full multi-source resolve when its
-        // first byte was requested. Resolve just the next one ahead of time
-        // and pin the answer in StreamChoice; playback then opens it without
-        // searching all over again.
-        val nextSource = upcoming.firstOrNull()?.takeIf { next ->
-            val key = SourceRegistry.parseTrackKey(next.mediaId)
+        // Source-backed tracks (NetEase, Kugou Concept, Soda Music, Bilibili, Subsonic, Addon)
+        // resolve their stream URL AND preload the first PRELOAD_BYTES (1 MB) into ExoPlayer's
+        // disk cache ahead of time, so switching to the next track starts instantaneously without
+        // waiting for a cold multi-source resolve + HTTP/TLS handshake. We also warm track #2's
+        // stream URL in StreamChoice so consecutive skips feel effortless.
+        val sourceUpcoming = upcoming.filter { item ->
+            val key = SourceRegistry.parseTrackKey(item.mediaId)
             val kind = key?.let { SourceRegistry.config(it.first)?.kind }
             (kind == SourceKind.NETEASE ||
                 kind == SourceKind.BILIBILI ||
                 kind == SourceKind.KUGOU_CONCEPT ||
-                kind == SourceKind.QISHUI) &&
-                next.mediaId !in Downloads.saved.value &&
-                next.mediaId !in playedIds
-        }
+                kind == SourceKind.QISHUI ||
+                kind == SourceKind.SUBSONIC ||
+                kind == SourceKind.ADDON) &&
+                item.mediaId !in Downloads.saved.value
+        }.take(2)
         val generation = sourceGeneration
-        sourceJob = nextSource?.let { next ->
-            val key = SourceRegistry.parseTrackKey(next.mediaId)
-            if (key == null) {
-                null
-            } else {
-                val (configId, trackId) = key
-                scope.launch {
-                    delay(3_000L)
-                    ensureActive()
-                    if (generation != sourceGeneration || StreamChoice.of(next.mediaId) != null) return@launch
-                    val stream = try {
-                        withTimeoutOrNull(15_000L) {
-                            SourceResolver.resolve(
-                                configId = configId,
-                                trackId = trackId,
-                                target = next.target,
-                                excludeConfigIds = StreamTrialGuard.blacklistedFor(next.mediaId),
-                            )
-                        }
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        null
-                    } ?: return@launch
+        sourceJob = sourceUpcoming.takeIf { it.isNotEmpty() }?.let { targets ->
+            scope.launch {
+                delay(800L)
+                for ((index, next) in targets.withIndex()) {
                     ensureActive()
                     if (generation != sourceGeneration) return@launch
-                    StreamChoice.rememberIfAbsent(
-                        next.mediaId,
-                        stream,
-                        substituted = stream.sourceConfigId != null && stream.sourceConfigId != configId,
-                    )
+                    val key = SourceRegistry.parseTrackKey(next.mediaId) ?: continue
+                    val (configId, trackId) = key
+                    if (StreamChoice.of(next.mediaId) == null) {
+                        val stream = try {
+                            withTimeoutOrNull(15_000L) {
+                                SourceResolver.resolve(
+                                    configId = configId,
+                                    trackId = trackId,
+                                    target = next.target,
+                                    excludeConfigIds = StreamTrialGuard.blacklistedFor(next.mediaId),
+                                )
+                            }
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                        ensureActive()
+                        if (generation != sourceGeneration) return@launch
+                        if (stream != null) {
+                            StreamChoice.rememberIfAbsent(
+                                next.mediaId,
+                                stream,
+                                substituted = stream.sourceConfigId != null && stream.sourceConfigId != configId,
+                            )
+                        }
+                    }
+                    // Preload the first 1 MB of audio bytes for the immediate next track
+                    // (index == 0) so playback begins immediately with zero buffering delay.
+                    if (index == 0 && StreamChoice.of(next.mediaId) != null) {
+                        val uri = Uri.parse("nightingale://watch?v=${next.mediaId}")
+                        val cacheKey = cacheKeyOf(uri)
+                        runCatching { fetch(cacheKey, uri, 0, PRELOAD_BYTES) }
+                            .onFailure {
+                                if (it is kotlinx.coroutines.CancellationException) throw it
+                                TrackLog.d(TAG, "next-track audio preload skipped for ${next.mediaId}: ${it.message}", about = next.mediaId)
+                            }
+                    }
+                    if (index < targets.lastIndex) {
+                        delay(1_500L)
+                    }
                 }
             }
         }
@@ -1613,10 +1629,38 @@ object AudioCache {
     fun prefetchDirect(upcoming: Upcoming) {
         directJob?.cancel()
         val id = upcoming.mediaId
-        // A source-backed row resolves through its own source when opened, and
-        // a downloaded or reverted track never reads this entry at all.
-        if (SourceRegistry.parseTrackKey(id) != null || id in Downloads.saved.value || OriginalVersion.isPinned(id)) {
+        // A downloaded or reverted track never reads this entry at all.
+        if (id in Downloads.saved.value || OriginalVersion.isPinned(id)) {
             directJob = null
+            return
+        }
+        val sourceKey = SourceRegistry.parseTrackKey(id)
+        if (sourceKey != null) {
+            val (configId, trackId) = sourceKey
+            directJob = scope.launch(TrackLog.about(id)) {
+                if (StreamChoice.of(id) == null) {
+                    val stream = runCatching {
+                        withTimeoutOrNull(15_000L) {
+                            SourceResolver.resolve(
+                                configId = configId,
+                                trackId = trackId,
+                                target = upcoming.target,
+                                excludeConfigIds = StreamTrialGuard.blacklistedFor(id),
+                            )
+                        }
+                    }.onFailure {
+                        if (it is kotlinx.coroutines.CancellationException) throw it
+                        TrackLog.d(TAG, "direct source read-ahead failed for $id: ${it.message}", about = id)
+                    }.getOrNull() ?: return@launch
+                    StreamChoice.rememberIfAbsent(
+                        id,
+                        stream,
+                        substituted = stream.sourceConfigId != null && stream.sourceConfigId != configId,
+                    )
+                }
+                val uri = Uri.parse("nightingale://watch?v=$id")
+                fetch(cacheKeyOf(uri), uri, 0, PRELOAD_BYTES)
+            }
             return
         }
         directJob = scope.launch(TrackLog.about(id)) {

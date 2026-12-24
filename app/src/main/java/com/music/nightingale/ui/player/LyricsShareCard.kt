@@ -62,6 +62,12 @@ import kotlinx.coroutines.withContext
  * in, so a passage too long for the frame lengthens the card instead of being
  * cut, or made small enough to hold a phone at arm's length to read.
  */
+internal enum class LyricsShareStyle {
+    GRADIENT,
+    APPLE,
+    SPOTIFY,
+}
+
 internal suspend fun renderLyricsShareCard(
     context: Context,
     card: LyricsShareRequest,
@@ -71,7 +77,8 @@ internal suspend fun renderLyricsShareCard(
     showLogo: Boolean = true,
     /** No backdrop: the card alone, to lay over a video of one. */
     transparent: Boolean = false,
-): Bitmap = lyricsCardPainter(context, card, story, showLogo, transparent).render(null)
+    style: LyricsShareStyle = LyricsShareStyle.GRADIENT,
+): Bitmap = lyricsCardPainter(context, card, story, showLogo, transparent, style).render(null)
 
 /**
  * The card laid out once, ready to be drawn at any moment of the song.
@@ -87,13 +94,14 @@ internal suspend fun lyricsCardPainter(
     story: Boolean = false,
     showLogo: Boolean = true,
     transparent: Boolean = false,
+    style: LyricsShareStyle = LyricsShareStyle.GRADIENT,
 ): LyricsCardPainter = withContext(Dispatchers.Default) {
     val type = Fonts(context)
     val cover = card.artworkUrl?.let { loadBitmap(context, it) }
     val layout = if (story) {
-        layoutStory(context, type, card, cover, showLogo, transparent)
+        layoutStory(context, type, card, cover, showLogo, transparent, style)
     } else {
-        layoutCard(context, type, card, cover, showLogo, transparent)
+        layoutCard(context, type, card, cover, showLogo, transparent, style)
     }
     LyricsCardPainter(layout, card.lines)
 }
@@ -121,6 +129,7 @@ private fun layoutCard(
     cover: Bitmap?,
     showLogo: Boolean,
     transparent: Boolean,
+    style: LyricsShareStyle = LyricsShareStyle.GRADIENT,
 ): CardLayout {
     // ── Sizing ──────────────────────────────────────────────────────────────
     // No room is reserved for the words to sit in: they get their own height,
@@ -143,7 +152,7 @@ private fun layoutCard(
 
     val bitmap = Bitmap.createBitmap(CARD_W, cardH.roundToInt(), Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bitmap)
-    if (!transparent) drawPlayerBackdrop(canvas, card.backdrop, cardH)
+    if (!transparent) drawStyledBackdrop(canvas, card.backdrop, cover, cardH, style)
 
     // ── Header ──────────────────────────────────────────────────────────────
     // The mark alone, at the top right — the same one the Replay carries, so
@@ -193,11 +202,12 @@ private fun layoutStory(
     cover: Bitmap?,
     showLogo: Boolean,
     transparent: Boolean,
+    style: LyricsShareStyle = LyricsShareStyle.GRADIENT,
 ): CardLayout {
     val height = MAX_CARD_H
     val bitmap = Bitmap.createBitmap(CARD_W, height.roundToInt(), Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bitmap)
-    if (!transparent) drawPlayerBackdrop(canvas, card.backdrop, height)
+    if (!transparent) drawStyledBackdrop(canvas, card.backdrop, cover, height, style)
 
     val left = (CARD_W - STORY_PANEL_W) / 2f
     val contentW = STORY_PANEL_W - STORY_PAD * 2
@@ -209,26 +219,56 @@ private fun layoutStory(
     val top = (height - panelH) / 2f
     val panel = RectF(left, top, left + STORY_PANEL_W, top + panelH)
 
-    // Frosted glass, faked on a software canvas: the backdrop is already a
-    // blur, so a light grey veil — lighter than the frame, as Apple's is — and
-    // a hairline rim read as the same material.
     val fill = Paint(Paint.ANTI_ALIAS_FLAG)
-    fill.color = 0x12000000
-    canvas.drawRoundRect(panel, STORY_RADIUS, STORY_RADIUS, fill)
-    fill.color = 0x1FFFFFFF
-    canvas.drawRoundRect(panel, STORY_RADIUS, STORY_RADIUS, fill)
     val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
+        this.style = Paint.Style.STROKE
         strokeWidth = 2f
-        color = 0x1FFFFFFF
     }
     val bandTop = panel.bottom - bandH
-    canvas.save()
-    canvas.clipPath(Path().apply { addRoundRect(panel, STORY_RADIUS, STORY_RADIUS, Path.Direction.CW) })
-    fill.color = 0x1AFFFFFF
-    canvas.drawRect(panel.left, bandTop, panel.right, panel.bottom, fill)
-    canvas.restore()
-    canvas.drawRoundRect(panel, STORY_RADIUS, STORY_RADIUS, rim)
+    when (style) {
+        LyricsShareStyle.SPOTIFY -> {
+            val accent = extractAccentColor(cover, card.backdrop)
+            // Spotify Lyrics Card: bold solid vibrant palette card + deeper footer strip
+            fill.color = accent
+            canvas.drawRoundRect(panel, STORY_RADIUS, STORY_RADIUS, fill)
+            canvas.save()
+            canvas.clipPath(Path().apply { addRoundRect(panel, STORY_RADIUS, STORY_RADIUS, Path.Direction.CW) })
+            fill.color = 0x26000000
+            canvas.drawRect(panel.left, bandTop, panel.right, panel.bottom, fill)
+            canvas.restore()
+            rim.color = 0x2EFFFFFF
+            canvas.drawRoundRect(panel, STORY_RADIUS, STORY_RADIUS, rim)
+        }
+        LyricsShareStyle.APPLE -> {
+            // Apple Music Lyrics Card: luminous liquid-glass panel with subtle white specular rim
+            fill.color = 0x24000000
+            canvas.drawRoundRect(panel, STORY_RADIUS, STORY_RADIUS, fill)
+            fill.color = 0x26FFFFFF
+            canvas.drawRoundRect(panel, STORY_RADIUS, STORY_RADIUS, fill)
+            canvas.save()
+            canvas.clipPath(Path().apply { addRoundRect(panel, STORY_RADIUS, STORY_RADIUS, Path.Direction.CW) })
+            fill.color = 0x22FFFFFF
+            canvas.drawRect(panel.left, bandTop, panel.right, panel.bottom, fill)
+            canvas.restore()
+            rim.strokeWidth = 2.5f
+            rim.color = 0x42FFFFFF
+            canvas.drawRoundRect(panel, STORY_RADIUS, STORY_RADIUS, rim)
+        }
+        LyricsShareStyle.GRADIENT -> {
+            // Frosted glass, faked on a software canvas
+            fill.color = 0x12000000
+            canvas.drawRoundRect(panel, STORY_RADIUS, STORY_RADIUS, fill)
+            fill.color = 0x1FFFFFFF
+            canvas.drawRoundRect(panel, STORY_RADIUS, STORY_RADIUS, fill)
+            canvas.save()
+            canvas.clipPath(Path().apply { addRoundRect(panel, STORY_RADIUS, STORY_RADIUS, Path.Direction.CW) })
+            fill.color = 0x1AFFFFFF
+            canvas.drawRect(panel.left, bandTop, panel.right, panel.bottom, fill)
+            canvas.restore()
+            rim.color = 0x1FFFFFFF
+            canvas.drawRoundRect(panel, STORY_RADIUS, STORY_RADIUS, rim)
+        }
+    }
 
     val x = left + STORY_PAD
 
@@ -485,10 +525,91 @@ internal class LyricsCardPainter internal constructor(
  * The player's backdrop alone, [height] tall at the card's width: what the
  * share video sits on when it has no animated cover to play under the words.
  */
-internal fun renderLyricsShareBackdrop(card: LyricsShareRequest, height: Int): Bitmap {
+internal fun renderLyricsShareBackdrop(
+    card: LyricsShareRequest,
+    height: Int,
+    style: LyricsShareStyle = LyricsShareStyle.GRADIENT,
+): Bitmap {
     val bitmap = Bitmap.createBitmap(CARD_W, height, Bitmap.Config.ARGB_8888)
-    drawPlayerBackdrop(Canvas(bitmap), card.backdrop, height.toFloat())
+    drawStyledBackdrop(Canvas(bitmap), card.backdrop, null, height.toFloat(), style)
     return bitmap
+}
+
+private fun drawStyledBackdrop(
+    canvas: Canvas,
+    backdrop: ImageBitmap?,
+    cover: Bitmap?,
+    height: Float,
+    style: LyricsShareStyle,
+) {
+    when (style) {
+        LyricsShareStyle.GRADIENT -> drawPlayerBackdrop(canvas, backdrop, height)
+        LyricsShareStyle.APPLE -> {
+            drawPlayerBackdrop(canvas, backdrop, height)
+            // Apple Music style: subtle deep vignette + warm top ambient sheen
+            val vignette = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = LinearGradient(
+                    0f, 0f, 0f, height,
+                    intArrayOf(0x38000000, 0x10000000, 0x52000000),
+                    floatArrayOf(0f, 0.45f, 1f),
+                    Shader.TileMode.CLAMP,
+                )
+            }
+            canvas.drawRect(0f, 0f, CARD_W.toFloat(), height, vignette)
+        }
+        LyricsShareStyle.SPOTIFY -> {
+            val accent = extractAccentColor(cover, backdrop)
+            val hsv = FloatArray(3)
+            Color.colorToHSV(accent, hsv)
+            val topBg = Color.HSVToColor(floatArrayOf(hsv[0], (hsv[1] * 0.90f).coerceIn(0.25f, 0.85f), (hsv[2] * 0.44f).coerceIn(0.14f, 0.34f)))
+            val botBg = Color.HSVToColor(floatArrayOf(hsv[0], (hsv[1] * 0.95f).coerceIn(0.20f, 0.85f), (hsv[2] * 0.22f).coerceIn(0.07f, 0.18f)))
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = LinearGradient(
+                    0f, 0f, 0f, height,
+                    intArrayOf(topBg, botBg),
+                    null,
+                    Shader.TileMode.CLAMP,
+                )
+            }
+            canvas.drawRect(0f, 0f, CARD_W.toFloat(), height, bgPaint)
+        }
+    }
+}
+
+private fun extractAccentColor(cover: Bitmap?, backdrop: ImageBitmap?): Int {
+    val raw = cover ?: backdrop?.asAndroidBitmap() ?: return 0xFF284664.toInt()
+    val src = if (raw.config == Bitmap.Config.HARDWARE) {
+        raw.copy(Bitmap.Config.ARGB_8888, false) ?: return 0xFF284664.toInt()
+    } else {
+        raw
+    }
+    var bestColor = 0xFF284664.toInt()
+    var bestScore = -1f
+    val hsv = FloatArray(3)
+    val stepX = (src.width / 8).coerceAtLeast(1)
+    val stepY = (src.height / 8).coerceAtLeast(1)
+    var y = stepY / 2
+    while (y < src.height) {
+        var x = stepX / 2
+        while (x < src.width) {
+            val pixel = src.getPixel(x, y)
+            Color.colorToHSV(pixel, hsv)
+            val sat = hsv[1]
+            val value = hsv[2]
+            val score = sat * 1.6f + (1f - kotlin.math.abs(value - 0.55f))
+            if (value in 0.15f..0.92f && score > bestScore) {
+                bestScore = score
+                bestColor = pixel
+            }
+            x += stepX
+        }
+        y += stepY
+    }
+    Color.colorToHSV(bestColor, hsv)
+    // Tune into Spotify's signature bold yet legible card color range
+    hsv[1] = hsv[1].coerceIn(0.38f, 0.78f)
+    hsv[2] = hsv[2].coerceIn(0.38f, 0.62f)
+    return Color.HSVToColor(hsv)
 }
 
 /**
