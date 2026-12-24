@@ -7266,6 +7266,14 @@ class PlaybackService : MediaLibraryService() {
      * tracks is more than it does anything with, but it decides that, not this.
      */
     private fun prefetchAround(player: ExoPlayer) {
+        val nextIndex = player.nextMediaItemIndex
+        val nextSongForUx = if (nextIndex != C.INDEX_UNSET) {
+            player.getMediaItemAt(nextIndex).toSong()
+        } else {
+            null
+        }
+        prefetchNextTrackUx(nextSongForUx)
+
         // Direct Source Stream reads ahead from its own window instead — see
         // [driveDirectWindow]. Anything the ordinary read-ahead had running
         // for the old queue is dropped with it.
@@ -7274,7 +7282,6 @@ class PlaybackService : MediaLibraryService() {
             if (preferredPrefetchRequest != null) cancelPrefetch()
             return
         }
-        val nextIndex = player.nextMediaItemIndex
         val upcomingSongs = if (nextIndex != C.INDEX_UNSET) {
             val end = (nextIndex + AudioCache.QUEUE_DEPTH - 1).coerceAtMost(player.mediaItemCount - 1)
             // A video about to be converted plays under another id, so every
@@ -7307,15 +7314,19 @@ class PlaybackService : MediaLibraryService() {
         }
 
         warm(upcomingSongs)
+    }
 
-        // UX Polish: Also pre-warm the immediate next track's cover artwork (Coil cache)
-        // and synced lyrics (LyricsRepository cache) so switching tracks displays the
-        // cover, ambient palette, audio, and synced lyrics instantaneously.
-        val nextSong = upcomingSongs.firstOrNull()
+    private var nextUxPrefetchId: String? = null
+    private var nextUxPrefetchJob: Job? = null
+
+    private fun prefetchNextTrackUx(nextSong: Song?) {
+        val nextId = nextSong?.videoId
+        if (nextId == nextUxPrefetchId) return
+        nextUxPrefetchId = nextId
         nextUxPrefetchJob?.cancel()
         nextUxPrefetchJob = nextSong?.let { song ->
             scope.launch(Dispatchers.IO) {
-                delay(1_200L)
+                delay(900L)
                 val artUrl = song.thumbnailUrl?.takeIf { it.isNotBlank() }
                 if (artUrl != null) {
                     runCatching {
@@ -7327,7 +7338,7 @@ class PlaybackService : MediaLibraryService() {
                 }
                 if (AppSettings.syncedLyrics.value && song.localUri == null) {
                     runCatching {
-                        kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                        kotlinx.coroutines.withTimeoutOrNull(8_000L) {
                             LyricsRepository.lyrics(
                                 videoId = song.videoId,
                                 title = song.title,
@@ -7343,8 +7354,6 @@ class PlaybackService : MediaLibraryService() {
             }
         }
     }
-
-    private var nextUxPrefetchJob: Job? = null
 
     /** Audio-version lookups running for the music-only setting, by video id. */
     private val musicOnlyLookups = HashMap<String, Job>()

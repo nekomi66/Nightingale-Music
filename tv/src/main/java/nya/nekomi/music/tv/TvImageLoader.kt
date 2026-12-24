@@ -70,7 +70,7 @@ object TvImageLoader {
         return runCatching {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "NightingaleTV/1.46")
+                .header("User-Agent", "NightingaleTV/1.47")
                 .build()
             val bytes = TvHttp.client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null

@@ -1440,10 +1440,10 @@ object AudioCache {
         sourceJob?.cancel()
         sourceGeneration++
         // Source-backed tracks (NetEase, Kugou Concept, Soda Music, Bilibili, Subsonic, Addon)
-        // resolve their stream URL AND preload the first PRELOAD_BYTES (1 MB) into ExoPlayer's
+        // resolve their stream URL AND preload the first ~30 seconds of audio into ExoPlayer's
         // disk cache ahead of time, so switching to the next track starts instantaneously without
-        // waiting for a cold multi-source resolve + HTTP/TLS handshake. We also warm track #2's
-        // stream URL in StreamChoice so consecutive skips feel effortless.
+        // waiting for a cold multi-source resolve + HTTP/TLS handshake or mid-track gap.
+        // We also warm track #2's stream URL in StreamChoice so consecutive skips feel effortless.
         val sourceUpcoming = upcoming.filter { item ->
             val key = SourceRegistry.parseTrackKey(item.mediaId)
             val kind = key?.let { SourceRegistry.config(it.first)?.kind }
@@ -1458,7 +1458,7 @@ object AudioCache {
         val generation = sourceGeneration
         sourceJob = sourceUpcoming.takeIf { it.isNotEmpty() }?.let { targets ->
             scope.launch {
-                delay(800L)
+                delay(600L)
                 for ((index, next) in targets.withIndex()) {
                     ensureActive()
                     if (generation != sourceGeneration) return@launch
@@ -1489,19 +1489,22 @@ object AudioCache {
                             )
                         }
                     }
-                    // Preload the first 1 MB of audio bytes for the immediate next track
-                    // (index == 0) so playback begins immediately with zero buffering delay.
-                    if (index == 0 && StreamChoice.of(next.mediaId) != null) {
+                    // Preload the first ~30 seconds of audio bytes for the immediate next track
+                    // (index == 0) so playback & AutoMix waveform analysis begin instantaneously
+                    // with zero buffering gap.
+                    val chosen = StreamChoice.of(next.mediaId)
+                    if (index == 0 && chosen != null) {
                         val uri = Uri.parse("nightingale://watch?v=${next.mediaId}")
                         val cacheKey = cacheKeyOf(uri)
-                        runCatching { fetch(cacheKey, uri, 0, PRELOAD_BYTES) }
+                        val bytes30s = preloadBytesFor30Seconds(chosen)
+                        runCatching { fetch(cacheKey, uri, 0, bytes30s) }
                             .onFailure {
                                 if (it is kotlinx.coroutines.CancellationException) throw it
-                                TrackLog.d(TAG, "next-track audio preload skipped for ${next.mediaId}: ${it.message}", about = next.mediaId)
+                                TrackLog.d(TAG, "next-track 30s audio preload skipped for ${next.mediaId}: ${it.message}", about = next.mediaId)
                             }
                     }
                     if (index < targets.lastIndex) {
-                        delay(1_500L)
+                        delay(1_200L)
                     }
                 }
             }
@@ -1659,7 +1662,8 @@ object AudioCache {
                     )
                 }
                 val uri = Uri.parse("nightingale://watch?v=$id")
-                fetch(cacheKeyOf(uri), uri, 0, PRELOAD_BYTES)
+                val bytes30s = preloadBytesFor30Seconds(StreamChoice.of(id))
+                fetch(cacheKeyOf(uri), uri, 0, bytes30s)
             }
             return
         }
@@ -2023,6 +2027,17 @@ object AudioCache {
         )
     }
 
+    /**
+     * Estimates how many bytes cover the first ~30 seconds of [stream] so
+     * next-track preloading buffers a full 30-second runway without gaps.
+     */
+    private fun preloadBytesFor30Seconds(stream: SourceStream?): Long {
+        val bitrateKbps = (stream?.format?.kbps ?: 0).takeIf { it > 0 }
+            ?: if (stream?.format?.isLossless == true) 1_100 else 320
+        val estimated = (bitrateKbps.toLong() * 1_000L / 8L) * 30L
+        return estimated.coerceIn(1_536_000L, 6_291_456L)
+    }
+
     fun requestAnalysisHead(uri: Uri) {
         // Each of these gates used to stop a head dead with nothing in the
         // log to show for it: an unwired cache or upstream looked from the
@@ -2036,6 +2051,7 @@ object AudioCache {
             return
         }
         val videoId = uri.getQueryParameter("v") ?: return
+        val isSourceBacked = SourceRegistry.parseTrackKey(videoId) != null
         // One round per track per session, and it is sized correctly up front
         // rather than grown into. See [analysisHeadSize] for why growing it was
         // the wrong shape.
@@ -2046,6 +2062,31 @@ object AudioCache {
         if (!analysisHeadsInFlight.add(videoId)) return
         scope.launch {
             try {
+                if (isSourceBacked) {
+                    // Domestic/source-backed tracks never have a YouTube Opus stream;
+                    // skip the dead YouTube probes and pull their own stream head directly
+                    // so AutoMix BPM/key/waveform analysis completes reliably and fast.
+                    val watchUri = Uri.parse("nightingale://watch?v=$videoId")
+                    val want = preloadBytesFor30Seconds(StreamChoice.of(videoId))
+                    analysisHeadWant[videoId] = want
+                    if (alignmentPrefixBytes(videoId) < want) {
+                        fetch(
+                            cacheKey = cacheKeyOf(watchUri),
+                            uri = watchUri,
+                            position = 0,
+                            length = want,
+                            pinKey = false,
+                        )
+                    }
+                    val held = alignmentPrefixBytes(videoId)
+                    if (held < MIN_ALIGNMENT_PREFIX_BYTES) {
+                        // Allow a later retry once stream resolution / preloading succeeds.
+                        analysisHeads.remove(videoId)
+                        TrackLog.w(TAG, "source analysis head for $videoId came up short: held=$held want=$want", videoId)
+                    }
+                    return@launch
+                }
+
                 val total = runCatching { StreamResolver.contentLength(videoId) }
                     .onFailure {
                         TrackLog.w(TAG, "contentLength failed for $videoId: ${it.message}", videoId)
@@ -2074,16 +2115,6 @@ object AudioCache {
                     pinKey = true,
                 )
                 if (alignmentPrefixBytes(videoId) < MIN_ALIGNMENT_PREFIX_BYTES) {
-                    // The plain Opus copy would not come: on the networks where
-                    // its googlevideo resolve fails it never does, while
-                    // playback of the very same track is unbothered because it
-                    // reads whichever source the substitution chose — which is
-                    // also exactly what the direction that *works* measures
-                    // against. So when the pinned copy comes up short, pull
-                    // that copy instead: alignment opens the fullest copy on
-                    // disk anyway, and a failed head here otherwise costs the
-                    // whole switch its smart align while the swap goes ahead
-                    // regardless.
                     pull(
                         videoId,
                         Uri.parse("nightingale://watch?v=$videoId"),
@@ -2095,10 +2126,7 @@ object AudioCache {
                 if (total > 0) recordContentLength(videoId, total)
                 val held = alignmentPrefixBytes(videoId)
                 if (held < MIN_ALIGNMENT_PREFIX_BYTES) {
-                    // The one line that says *this* fetch failed, as opposed to
-                    // the read-ahead chatter around it: every cause below
-                    // already logs its own message at debug, but nothing said
-                    // where a round ended or what it had to work with.
+                    analysisHeads.remove(videoId)
                     TrackLog.w(
                         TAG,
                         "analysis head for $videoId came up short: " +

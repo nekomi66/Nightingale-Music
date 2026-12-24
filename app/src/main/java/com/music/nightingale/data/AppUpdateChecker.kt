@@ -9,6 +9,9 @@ import androidx.core.content.FileProvider
 import com.music.nightingale.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -87,17 +90,38 @@ object AppUpdateChecker {
     }
 
     private val updateDownloadClient: OkHttpClient by lazy {
+        val dispatcher = okhttp3.Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = DOWNLOAD_THREADS
+        }
         Http.transportClient.newBuilder()
             .dns(updateDns)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
+            .dispatcher(dispatcher)
+            .connectionPool(okhttp3.ConnectionPool(DOWNLOAD_THREADS, 2, TimeUnit.MINUTES))
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
             .build()
     }
+
+    private val updateProbeClient: OkHttpClient by lazy {
+        Http.transportClient.newBuilder()
+            .dns(updateDns)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private const val DOWNLOAD_THREADS = 32
+    private const val MIN_SEGMENTED_BYTES = 2L * 1024 * 1024
 
     /** Where this update's APK download currently stands, for the dialog's progress row. */
     sealed interface DownloadState {
         data object Idle : DownloadState
-        data class Downloading(val fraction: Float) : DownloadState
+        data class Downloading(
+            val fraction: Float,
+            val detail: String = "",
+        ) : DownloadState
         data class Ready(val file: File) : DownloadState
         data class Failed(val message: String) : DownloadState
     }
@@ -249,71 +273,305 @@ object AppUpdateChecker {
             !tail.contains('_')
     }
 
+    private data class DownloadRoute(
+        val label: String,
+        val url: String,
+        val supportsRange: Boolean,
+        val totalBytes: Long?,
+        val latencyMs: Long,
+    )
+
+    private fun candidateDownloadRoutes(originalUrl: String): List<Pair<String, String>> {
+        val routes = mutableListOf("GitHub 直连" to originalUrl)
+        if (originalUrl.startsWith("https://github.com/", ignoreCase = true)) {
+            routes += "加速节点 A" to "https://ghfast.top/$originalUrl"
+            routes += "加速节点 B" to "https://gh-proxy.com/$originalUrl"
+            routes += "加速节点 C" to "https://ghproxy.net/$originalUrl"
+        }
+        return routes
+    }
+
+    private suspend fun probeFastestRoutes(originalUrl: String, knownSize: Long?): List<DownloadRoute> =
+        kotlinx.coroutines.coroutineScope {
+            val candidates = candidateDownloadRoutes(originalUrl)
+            val jobs = candidates.map { (label, candidateUrl) ->
+                async(Dispatchers.IO) {
+                    val started = System.nanoTime()
+                    runCatching {
+                        val req = Request.Builder()
+                            .url(candidateUrl)
+                            .header("Range", "bytes=0-0")
+                            .build()
+                        updateProbeClient.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful && resp.code != 206) return@use null
+                            val elapsedMs = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+                            val rangeHeader = resp.header("Content-Range")
+                            val rangeTotal = rangeHeader
+                                ?.substringAfter('/', "")
+                                ?.trim()
+                                ?.toLongOrNull()
+                                ?.takeIf { it > 0L }
+                            val total = rangeTotal
+                                ?: resp.body.contentLength().takeIf { it > 1L }
+                                ?: knownSize
+                            val supportsRange = resp.code == 206 ||
+                                resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
+                            DownloadRoute(
+                                label = label,
+                                url = resp.request.url.toString(),
+                                supportsRange = supportsRange && total != null && total >= MIN_SEGMENTED_BYTES,
+                                totalBytes = total,
+                                latencyMs = elapsedMs,
+                            )
+                        }
+                    }.getOrNull()
+                }
+            }
+            val probed = jobs.mapNotNull { it.await() }.sortedBy { it.latencyMs }
+            if (probed.isNotEmpty()) {
+                probed
+            } else {
+                listOf(
+                    DownloadRoute(
+                        label = "GitHub 直连",
+                        url = originalUrl,
+                        supportsRange = false,
+                        totalBytes = knownSize,
+                        latencyMs = 0L,
+                    ),
+                )
+            }
+        }
+
+    private fun formatSpeed(bytesPerSec: Double): String = when {
+        bytesPerSec >= 1024.0 * 1024.0 -> String.format(java.util.Locale.ROOT, "%.1f MB/s", bytesPerSec / (1024.0 * 1024.0))
+        bytesPerSec >= 1024.0 -> String.format(java.util.Locale.ROOT, "%.0f KB/s", bytesPerSec / 1024.0)
+        else -> "${bytesPerSec.toLong()} B/s"
+    }
+
+    private fun sha256OfFile(file: File): Pair<String, Long> {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(128 * 1024)
+        var total = 0L
+        file.inputStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
+                total += n
+            }
+        }
+        val hex = digest.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
+        return hex to total
+    }
+
+    private suspend fun downloadSegmented(
+        route: DownloadRoute,
+        target: File,
+        totalBytes: Long,
+        threads: Int = DOWNLOAD_THREADS,
+    ): Boolean = kotlinx.coroutines.coroutineScope {
+        val actualThreads = threads.coerceIn(2, DOWNLOAD_THREADS)
+        val chunkSize = (totalBytes + actualThreads - 1L) / actualThreads
+        java.io.RandomAccessFile(target, "rw").use { raf ->
+            raf.setLength(totalBytes)
+        }
+        val downloaded = java.util.concurrent.atomic.AtomicLong(0L)
+        val lastPublishAt = java.util.concurrent.atomic.AtomicLong(0L)
+        val startedNs = System.nanoTime()
+
+        fun publishProgress(force: Boolean = false) {
+            val now = System.currentTimeMillis()
+            val prev = lastPublishAt.get()
+            if (!force && now - prev < 120L) return
+            if (!force && !lastPublishAt.compareAndSet(prev, now)) return
+            val bytes = downloaded.get().coerceAtMost(totalBytes)
+            val frac = (bytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+            val elapsedSec = ((System.nanoTime() - startedNs) / 1_000_000_000.0).coerceAtLeast(0.1)
+            val speed = formatSpeed(bytes / elapsedSec)
+            val pct = (frac * 100f).toInt().coerceIn(0, 100)
+            _download.value = DownloadState.Downloading(
+                fraction = frac,
+                detail = "${route.label} · ${actualThreads} 线程 · $speed · $pct%",
+            )
+        }
+
+        val workers = (0 until actualThreads).map { part ->
+            val start = part * chunkSize
+            val end = minOf(totalBytes - 1L, start + chunkSize - 1L)
+            async(Dispatchers.IO) {
+                if (start > end) return@async
+                var partWritten = 0L
+                var attempt = 0
+                var lastError: Exception? = null
+                while (attempt < 3) {
+                    if (downloadCancelled) throw CancellationException("Download cancelled")
+                    val rangeStart = start + partWritten
+                    if (rangeStart > end) return@async
+                    try {
+                        val req = Request.Builder()
+                            .url(route.url)
+                            .header("Range", "bytes=$rangeStart-$end")
+                            .build()
+                        updateDownloadClient.newCall(req).execute().use { resp ->
+                            if (resp.code != 206 && !(rangeStart == 0L && resp.isSuccessful)) {
+                                throw IOException("Segment HTTP ${resp.code}")
+                            }
+                            val body = resp.body
+                            java.io.RandomAccessFile(target, "rw").use { raf ->
+                                raf.seek(rangeStart)
+                                val buffer = ByteArray(64 * 1024)
+                                body.byteStream().use { input ->
+                                    while (true) {
+                                        if (downloadCancelled) throw CancellationException("Download cancelled")
+                                        val maxRemaining = (end - (start + partWritten) + 1L).coerceAtMost(buffer.size.toLong()).toInt()
+                                        if (maxRemaining <= 0) break
+                                        val read = input.read(buffer, 0, maxRemaining)
+                                        if (read == -1) break
+                                        raf.write(buffer, 0, read)
+                                        partWritten += read
+                                        downloaded.addAndGet(read.toLong())
+                                        publishProgress()
+                                    }
+                                }
+                            }
+                        }
+                        if (start + partWritten > end) return@async
+                        throw IOException("Truncated segment $part ($partWritten/${end - start + 1})")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        lastError = e
+                        attempt++
+                        if (attempt < 3) kotlinx.coroutines.delay(350L * attempt)
+                    }
+                }
+                throw lastError ?: IOException("Segment $part failed")
+            }
+        }
+        workers.forEach { it.await() }
+        publishProgress(force = true)
+        true
+    }
+
+    private fun downloadSingleStream(route: DownloadRoute, target: File) {
+        val startedNs = System.nanoTime()
+        var lastPublishAt = 0L
+        var readTotal = 0L
+        val request = Request.Builder().url(route.url).build()
+        updateDownloadClient.newCall(request).execute().use { response ->
+            check(response.isSuccessful) { "Download failed: HTTP ${response.code}" }
+            val body = response.body
+            val total = body.contentLength().takeIf { it > 0 } ?: route.totalBytes
+            body.byteStream().use { input ->
+                target.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        if (downloadCancelled) throw CancellationException("Download cancelled")
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        output.write(buffer, 0, read)
+                        readTotal += read
+                        val now = System.currentTimeMillis()
+                        if (now - lastPublishAt >= 120L) {
+                            lastPublishAt = now
+                            val elapsedSec = ((System.nanoTime() - startedNs) / 1_000_000_000.0).coerceAtLeast(0.1)
+                            val speed = formatSpeed(readTotal / elapsedSec)
+                            val frac = total?.let { (readTotal.toFloat() / it).coerceIn(0f, 1f) } ?: 0f
+                            val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                            _download.value = DownloadState.Downloading(
+                                fraction = frac,
+                                detail = "${route.label} · $speed · $pct%",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /**
-     * Streams the current update's APK into the app cache, reporting progress
-     * through [download]. A finished file survives a cancelled dialog: until
-     * the state is reset, "Install Now" comes straight back without a second
-     * download.
+     * Streams the current update's APK into the app cache, racing DNS/mirrors
+     * and downloading with up to 32 parallel HTTP Range threads when supported,
+     * with full SHA-256 verification before install.
      */
     suspend fun downloadApk(context: Context): Unit = withContext(Dispatchers.IO) {
         val info = _available.value ?: return@withContext
         val url = info.apkUrl ?: return@withContext
         downloadCancelled = false
-        _download.value = DownloadState.Downloading(0f)
+        _download.value = DownloadState.Downloading(0f, "正在 DNS 与多线路测速择优…")
 
         runCatching {
             val dir = File(context.cacheDir, CACHE_SUBDIR).apply { mkdirs() }
-            // Drop anything left over from an earlier attempt.
             dir.listFiles()?.forEach { it.delete() }
             val target = File(dir, "nightingale-${info.version}.apk")
 
-            val request = Request.Builder().url(url).build()
-            val digest = MessageDigest.getInstance("SHA-256")
-            var readTotal = 0L
-            updateDownloadClient.newCall(request).execute().use { response ->
-                check(response.isSuccessful) { "Download failed: HTTP ${response.code}" }
-                val body = response.body ?: error("Empty download body")
-                val total = body.contentLength().takeIf { it > 0 }
+            val routes = probeFastestRoutes(url, info.apkSize)
+            if (downloadCancelled) {
+                target.delete()
+                _download.value = DownloadState.Idle
+                return@withContext
+            }
 
-                body.byteStream().use { input ->
-                    target.outputStream().use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            if (downloadCancelled) {
-                                target.delete()
-                                _download.value = DownloadState.Idle
-                                return@withContext
-                            }
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            output.write(buffer, 0, read)
-                            digest.update(buffer, 0, read)
-                            readTotal += read
-                            total?.let {
-                                _download.value =
-                                    DownloadState.Downloading((readTotal.toFloat() / it).coerceIn(0f, 1f))
-                            }
-                        }
+            var downloadedOk = false
+            var lastFailure: Throwable? = null
+            for (route in routes) {
+                if (downloadCancelled) {
+                    target.delete()
+                    _download.value = DownloadState.Idle
+                    return@withContext
+                }
+                if (target.exists()) target.delete()
+                val attempt = runCatching {
+                    val total = route.totalBytes ?: info.apkSize
+                    if (route.supportsRange && total != null && total >= MIN_SEGMENTED_BYTES) {
+                        _download.value = DownloadState.Downloading(
+                            0f,
+                            "${route.label} (${route.latencyMs}ms) · 32 线程加速中…",
+                        )
+                        downloadSegmented(route, target, total, DOWNLOAD_THREADS)
+                    } else {
+                        _download.value = DownloadState.Downloading(
+                            0f,
+                            "${route.label} (${route.latencyMs}ms) · 连接中…",
+                        )
+                        downloadSingleStream(route, target)
                     }
                 }
+                if (attempt.isSuccess) {
+                    val (actualSha, actualSize) = sha256OfFile(target)
+                    val expectedSize = info.apkSize
+                    val verifyError = when {
+                        expectedSize != null && actualSize != expectedSize ->
+                            "Downloaded APK size does not match the release"
+                        info.apkSha256 != null && !info.apkSha256.equals(actualSha, ignoreCase = true) ->
+                            "Downloaded APK failed its SHA-256 check"
+                        else -> null
+                    }
+                    if (verifyError == null) {
+                        downloadedOk = true
+                        break
+                    } else {
+                        target.delete()
+                        lastFailure = IllegalStateException(verifyError)
+                    }
+                } else {
+                    val err = attempt.exceptionOrNull()
+                    if (err is CancellationException || downloadCancelled) {
+                        target.delete()
+                        _download.value = DownloadState.Idle
+                        return@withContext
+                    }
+                    target.delete()
+                    lastFailure = err
+                }
             }
-            val actual = digest.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
-            val expectedSize = info.apkSize
-            val failure = when {
-                expectedSize != null && readTotal != expectedSize -> "Downloaded APK size does not match the release"
-                info.apkSha256 != null && !info.apkSha256.equals(actual, ignoreCase = true) ->
-                    "Downloaded APK failed its SHA-256 check"
-                else -> null
-            }
-            if (failure != null) {
-                // Never leave a file that failed verification where a later
-                // install could pick it up.
-                target.delete()
-                error(failure)
+            if (!downloadedOk) {
+                throw lastFailure ?: IOException("Download failed")
             }
             _download.value = DownloadState.Ready(target)
         }.onFailure { error ->
-            _download.value = if (downloadCancelled) {
+            _download.value = if (downloadCancelled || error is CancellationException) {
                 DownloadState.Idle
             } else {
                 DownloadState.Failed(error.message ?: "Download failed")

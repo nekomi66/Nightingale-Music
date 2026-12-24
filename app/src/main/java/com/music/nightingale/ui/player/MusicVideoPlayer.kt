@@ -77,13 +77,13 @@ object MusicVideoEngine {
 
     private const val TAG = "MusicVideo"
 
-    /** Past this the picture jumps to the audio; under it, its rate is nudged. */
-    private const val SEEK_DRIFT_MS = 450L
-    private const val IGNORE_DRIFT_MS = 25L
+    /** Past this the picture jumps to the audio; under it, its rate is nudged smoothly. */
+    private const val SEEK_DRIFT_MS = 900L
+    private const val IGNORE_DRIFT_MS = 60L
     private const val SYNC_EVERY_MS = 250L
 
     /** No second seek inside this, while the first is still landing. */
-    private const val SEEK_COOLDOWN_MS = 1_500L
+    private const val SEEK_COOLDOWN_MS = 3_000L
 
     /** How long the picture outlives its last surface: a rotation, a sheet reopened. */
     private const val RELEASE_GRACE_MS = 4_000L
@@ -303,6 +303,16 @@ object MusicVideoEngine {
     }
 
     private fun ensurePlayer(context: Context): ExoPlayer = player ?: ExoPlayer.Builder(context)
+        .setLoadControl(
+            androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    15_000, // minBufferMs
+                    45_000, // maxBufferMs
+                    1_500,  // bufferForPlaybackMs
+                    3_000,  // bufferForPlaybackAfterRebufferMs
+                )
+                .build(),
+        )
         .build()
         .apply {
             volume = 0f
@@ -761,7 +771,13 @@ object MusicVideoEngine {
             val exo = player ?: return@launch
             val upstream = OkHttpDataSource.Factory(Http.client)
                 .setDefaultRequestProperties(stream.headers)
-            val source = ProgressiveMediaSource.Factory(ChunkedDataSource.Factory(upstream, CHUNK_BYTES))
+            val isDomesticMp4 = stream.profileId == "netease_mv" || stream.profileId == "bilibili_mv"
+            val dataSourceFactory = if (isDomesticMp4) {
+                upstream
+            } else {
+                ChunkedDataSource.Factory(upstream, CHUNK_BYTES)
+            }
+            val source = ProgressiveMediaSource.Factory(dataSourceFactory)
                 .createMediaSource(MediaItem.fromUri(stream.url))
             if (stream.aspect > 0f) _aspect.value = stream.aspect
             _quality.value = _quality.value.copy(heights = stream.heights, activeHeight = stream.height)
@@ -834,8 +850,8 @@ object MusicVideoEngine {
             if (now - lastSeekAt > SEEK_COOLDOWN_MS) seek(exo, audioPos + seekLeadMs)
             return
         }
-        // Catch up (or wait) over about a second, rather than jumping.
-        val nudge = if (abs(drift) > IGNORE_DRIFT_MS) (-drift / 1000f).coerceIn(-0.1f, 0.1f) else 0f
+        // Gently catch up (or wait) without visible frame-rate jitter.
+        val nudge = if (abs(drift) > IGNORE_DRIFT_MS) (-drift / 1800f).coerceIn(-0.06f, 0.06f) else 0f
         setSpeed(exo, speed * (1f + nudge))
     }
 

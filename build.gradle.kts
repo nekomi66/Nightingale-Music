@@ -42,8 +42,8 @@ buildscript {
  * No "v" in the name — the in-app updater reads it as a number; the "v" is the
  * release tag's alone.
  */
-extra["nightingaleVersionCode"] = 129
-extra["nightingaleVersionName"] = "1.46"
+extra["nightingaleVersionCode"] = 130
+extra["nightingaleVersionName"] = "1.47"
 
 /*
  * Bump this by hand before cutting each sideloaded test build ("beta2",

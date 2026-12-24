@@ -227,9 +227,11 @@ internal fun defaultUpdateDns(): UpdateDns {
         .build()
     return UpdateDns(
         providers = listOf(
-            DohDnsProvider("alidns", "https://dns.alidns.com/resolve", dohClient),
-            DohDnsProvider("dnspod", "https://doh.pub/dns-query", dohClient),
-            DohDnsProvider("cloudflare", "https://cloudflare-dns.com/dns-query", dohClient),
+            DohDnsProvider("AliDNS", "https://dns.alidns.com/resolve", dohClient),
+            DohDnsProvider("DNSPod", "https://doh.pub/dns-query", dohClient),
+            DohDnsProvider("360DoH", "https://doh.360.cn/resolve", dohClient),
+            DohDnsProvider("Cloudflare", "https://cloudflare-dns.com/dns-query", dohClient),
+            DohDnsProvider("Quad9", "https://dns.quad9.net:5053/dns-query", dohClient),
         ),
     )
 }

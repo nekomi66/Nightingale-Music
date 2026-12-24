@@ -190,6 +190,15 @@ fun UpdateAvailableDialog(
                             )
                         }
                     }
+                    if (downloading != null && downloading.detail.isNotBlank()) {
+                        Text(
+                            text = downloading.detail,
+                            modifier = Modifier.padding(top = 6.dp),
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f),
+                            textAlign = TextAlign.Center,
+                        )
+                    }
                 }
                 if (state is AppUpdateChecker.DownloadState.Failed) {
                     Text(
