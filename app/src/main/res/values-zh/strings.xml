@@ -1316,4 +1316,22 @@
     <string name="lyrics_share_spotify_canvas">Spotify 风格</string>
     <string name="spotify_import_language_preference">语言偏好</string>
     <string name="spotify_import_language_hint">例如：华语、粤语、日语、韩语…</string>
+
+    <!-- 强制法律免责与版权合规声明 -->
+    <string name="legal_disclaimer_title">使用须知与版权免责声明</string>
+    <string name="legal_disclaimer_subtitle">在开始使用夜莺音乐（Nightingale Music）前，请完整阅读并确认以下条款。</string>
+    <string name="legal_disclaimer_clause_1_title">1. 软件定位与非关联声明</string>
+    <string name="legal_disclaimer_clause_1_body">本软件是基于 GPL-3.0 协议发布的开源音频播放器与技术研究项目，不托管、不存储、不分发任何受版权保护的音频、歌词或封面内容，亦与网易云音乐、酷狗音乐、汽水音乐、Bilibili、Spotify、Apple Music 等第三方平台不存在任何隶属、合作或官方授权关系。</string>
+    <string name="legal_disclaimer_clause_2_title">2. 版权合规与合法使用承诺</string>
+    <string name="legal_disclaimer_clause_2_body">用户应优先使用本地音频或个人自建媒体服务器（如 Navidrome / WebDAV / SMB）。访问任何第三方网络资源时，须严格遵守所在地著作权法及对应平台用户协议；严禁将本软件用于商业用途、批量抓取、二次分发或任何侵权行为。请支持正版音乐，非本人拥有合法版权的临时缓存数据请于 24 小时内自行清除。</string>
+    <string name="legal_disclaimer_clause_3_title">3. 第三方账号与可选功能风险自担</string>
+    <string name="legal_disclaimer_clause_3_body">用户主动登录的第三方账号凭证仅加密保存在本机，不会上传至开发者服务器。自动签到等实验性功能默认关闭，如用户自行开启并导致账号受限、封禁或权益异常，相关风险与后果由用户自行承担。</string>
+    <string name="legal_disclaimer_clause_4_title">4. 隐私保护与崩溃诊断告知</string>
+    <string name="legal_disclaimer_clause_4_body">匿名崩溃诊断（Sentry）仅在您同意本声明后才会初始化，上报前会剥离用户标识与请求上下文，您可随时在「设置」中将其关闭。</string>
+    <string name="legal_disclaimer_clause_5_title">5. 权利人投诉与下架通道</string>
+    <string name="legal_disclaimer_clause_5_body">如版权方或权利人认为本项目存在任何侵权或不当集成，请通过 GitHub 仓库 Issues 或 Security 渠道联系维护者，我们将在核实后第一时间配合移除相关代码或功能。</string>
+    <string name="legal_disclaimer_checkbox">我已仔细阅读并充分理解上述全部条款，承诺仅用于个人合法学习与非商业用途，并自行承担使用风险。</string>
+    <string name="legal_disclaimer_decline">不同意并退出</string>
+    <string name="legal_disclaimer_accept">同意并继续</string>
+    <string name="legal_disclaimer_accept_countdown">同意并继续 (%1$ds)</string>
 </resources>

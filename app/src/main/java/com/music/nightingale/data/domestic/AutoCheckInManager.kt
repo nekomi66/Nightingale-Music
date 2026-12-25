@@ -41,7 +41,7 @@ data class PlatformCheckInStatus(
 )
 
 data class AutoCheckInState(
-    val enabled: Boolean = true,
+    val enabled: Boolean = false,
     val running: Boolean = false,
     val lastRunTimestamp: String = "",
     val kugou: PlatformCheckInStatus = PlatformCheckInStatus("酷狗概念版", false, "", "未签到", false),
@@ -99,7 +99,7 @@ object AutoCheckInManager {
         val ctx = context.applicationContext
         appContext = ctx
         val prefs = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val enabled = prefs.getBoolean(KEY_ENABLED, true)
+        val enabled = prefs.getBoolean(KEY_ENABLED, false)
         val neAccount = NeteaseCookieStore.accountKey()
         val storedNeAccount = prefs.getString(KEY_NE_ACCOUNT, null)
         val resetNe = neteaseCheckInResetRequired(storedNeAccount, neAccount)
@@ -272,7 +272,9 @@ object AutoCheckInManager {
 
     /** Runs automatic check-in if enabled and not yet completed today (Beijing Time). */
     suspend fun runIfDue(): AutoCheckInState = runMutex.withLock {
-        if (!_state.value.enabled) return@withLock _state.value.copy(retryable = false)
+        if (!_state.value.enabled || !com.music.nightingale.data.settings.AppSettings.legalDisclaimerAccepted.value) {
+            return@withLock _state.value.copy(retryable = false)
+        }
         val today = todayBeijing()
         val kg = KugouConceptStore.state.value
         val soda = SodaMusicStore.state.value

@@ -1419,4 +1419,22 @@
     <string name="replay_year_summary_minutes">Minutes listened</string>
     <string name="replay_year_mute">Mute the story</string>
     <string name="replay_year_unmute">Unmute the story</string>
+
+    <!-- Mandatory Legal Disclaimer & Copyright Compliance -->
+    <string name="legal_disclaimer_title">Legal Notice &amp; Terms of Use</string>
+    <string name="legal_disclaimer_subtitle">Please read and confirm the following terms carefully before using Nightingale Music.</string>
+    <string name="legal_disclaimer_clause_1_title">1. Open-Source Player &amp; Non-Affiliation</string>
+    <string name="legal_disclaimer_clause_1_body">Nightingale Music is an open-source audio player released under GPL-3.0 for personal learning and technical research. It does not host, store, or distribute copyrighted audio, lyrics, or artwork, and is not affiliated with or endorsed by NetEase Cloud Music, Kugou, Qishui/Douyin, Bilibili, Spotify, or Apple Music.</string>
+    <string name="legal_disclaimer_clause_2_title">2. Copyright &amp; Lawful Use</string>
+    <string name="legal_disclaimer_clause_2_body">You are solely responsible for ensuring that any media, local files, self-hosted servers, or third-party sources you access comply with applicable copyright laws and platform terms. Commercial use, bulk scraping, redistribution, or piracy is strictly prohibited. Please support official licensed music services and delete any cached third-party content you do not own within 24 hours.</string>
+    <string name="legal_disclaimer_clause_3_title">3. Third-Party Accounts &amp; Optional Automation</string>
+    <string name="legal_disclaimer_clause_3_body">Any third-party cookies or tokens you enter are stored encrypted on your device only. Optional automation features (such as daily check-in) are disabled by default; enabling them is entirely at your own risk, including potential account restrictions.</string>
+    <string name="legal_disclaimer_clause_4_title">4. Privacy &amp; Crash Diagnostics</string>
+    <string name="legal_disclaimer_clause_4_body">Anonymous crash diagnostics (Sentry) are only initialized after you accept these terms, strip personal/request data before sending, and can be turned off at any time in Settings.</string>
+    <string name="legal_disclaimer_clause_5_title">5. Copyright Takedown &amp; DMCA Contact</string>
+    <string name="legal_disclaimer_clause_5_body">If you are a rights holder and believe any code or integration in this open-source project infringes your rights, please contact the maintainers via the GitHub repository Issues or Security channel for prompt removal.</string>
+    <string name="legal_disclaimer_checkbox">I have read and understood all terms above, and agree to use this app solely for lawful, non-commercial personal purposes.</string>
+    <string name="legal_disclaimer_decline">Decline &amp; Exit</string>
+    <string name="legal_disclaimer_accept">Agree &amp; Continue</string>
+    <string name="legal_disclaimer_accept_countdown">Agree &amp; Continue (%1$ds)</string>
 </resources>

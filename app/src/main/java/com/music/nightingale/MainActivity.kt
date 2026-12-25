@@ -367,6 +367,7 @@ import com.music.nightingale.ui.screens.LibraryScreen
 import com.music.nightingale.ui.screens.MoodGenrePlaylistsScreen
 import com.music.nightingale.ui.screens.SearchScreen
 import com.music.nightingale.data.settings.SongSort
+import com.music.nightingale.ui.onboarding.LegalDisclaimerDialog
 import com.music.nightingale.ui.onboarding.OnboardingScreen
 import com.music.nightingale.ui.replay.ReplayScreen
 import com.music.nightingale.ui.replay.cards
@@ -833,6 +834,7 @@ private fun NightingaleApp(
     // The modal player owns light status glyphs and its own contrast scrim.
     // Every other surface follows the theme; Replay's page and stories remain
     // dark artwork either way. So is the welcome, drawn over all of it.
+    val legalDisclaimerAccepted by AppSettings.legalDisclaimerAccepted.collectAsStateWithLifecycle()
     val onboardingComplete by AppSettings.onboardingComplete.collectAsStateWithLifecycle()
     // Held through the slide away as well, so the glyphs don't turn dark over
     // the mesh while it is still on its way off the screen.
@@ -871,7 +873,7 @@ private fun NightingaleApp(
     val isExploreFeedVisible = (route == null && detail == null && selectedTab == TAB_EXPLORE_FEED) ||
         route == AppRoute.ExploreFeed
     SystemBarIcons(
-        dark = !darkTheme && !showNowPlaying && !isExploreFeedVisible && route != AppRoute.Replay && replayStory == null && !onboardingVisible,
+        dark = !darkTheme && !showNowPlaying && !isExploreFeedVisible && route != AppRoute.Replay && replayStory == null && !onboardingVisible && legalDisclaimerAccepted,
     )
 
     val homeState by viewModel.home.collectAsStateWithLifecycle()
@@ -5721,8 +5723,18 @@ private fun NightingaleApp(
             )
         }
 
-        // ---- Update available (once per launch; held until the welcome is done) ----
-        if (showUpdateDialog && onboardingComplete) {
+        // ---- Mandatory legal disclaimer & copyright compliance gate ----
+        if (!legalDisclaimerAccepted) {
+            LegalDisclaimerDialog(
+                onAccept = AppSettings::acceptLegalDisclaimer,
+                onDecline = {
+                    (context as? android.app.Activity)?.finishAffinity()
+                },
+            )
+        }
+
+        // ---- Update available (once per launch; held until legal consent and welcome are done) ----
+        if (showUpdateDialog && legalDisclaimerAccepted && onboardingComplete) {
             updateNotice?.let { update ->
                 UpdateAvailableDialog(
                     version = update.version,

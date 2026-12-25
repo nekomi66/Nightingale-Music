@@ -476,6 +476,13 @@ object AppSettings {
     val reduceAnimation = MutableStateFlow(false)
 
     /**
+     * Whether the user has accepted the current version of the mandatory legal
+     * disclaimer & copyright compliance notice. Incrementing
+     * [LEGAL_DISCLAIMER_VERSION] re-prompts existing users when terms change.
+     */
+    val legalDisclaimerAccepted = MutableStateFlow(false)
+
+    /**
      * Whether the welcome pages (party name, then YouTube sign-in) have been
      * through. Absent rather than true for anyone updating from a build that
      * had no onboarding, so they get it once too — they have no party name yet.
@@ -1117,6 +1124,8 @@ object AppSettings {
         showNowPlayingSpectrum.value = prefs.getBoolean(KEY_SHOW_SPECTRUM, true)
         showListenTogetherButton.value = prefs.getBoolean(KEY_LISTEN_TOGETHER_BUTTON, false)
         reduceAnimation.value = prefs.getBoolean(KEY_REDUCE_ANIMATION, false)
+        legalDisclaimerAccepted.value =
+            prefs.getInt(KEY_LEGAL_DISCLAIMER_VERSION, 0) >= LEGAL_DISCLAIMER_VERSION
         onboardingComplete.value = prefs.getBoolean(KEY_ONBOARDING_COMPLETE, false)
         highPerformanceMode.value = prefs.getBoolean(KEY_HIGH_PERFORMANCE_MODE, true)
         performanceRefreshRate.value = normalizePerformanceRefreshRate(
@@ -1592,6 +1601,14 @@ object AppSettings {
         val editor = prefs.edit().putBoolean(KEY_REDUCE_ANIMATION, value)
         if (value) editor.putBoolean(KEY_HIGH_PERFORMANCE_MODE, false)
         editor.apply()
+    }
+
+    fun acceptLegalDisclaimer() {
+        legalDisclaimerAccepted.value = true
+        prefs.edit().putInt(KEY_LEGAL_DISCLAIMER_VERSION, LEGAL_DISCLAIMER_VERSION).apply()
+        if (this::appContext.isInitialized) {
+            com.music.nightingale.data.DiagnosticReporting.sync(appContext)
+        }
     }
 
     fun setOnboardingComplete() {
@@ -2514,6 +2531,8 @@ object AppSettings {
     private const val KEY_LISTEN_TOGETHER_BUTTON = "show_listen_together_button"
     private const val KEY_CACHE_LIMIT = "audio_cache_limit_bytes"
     private const val KEY_REDUCE_ANIMATION = "reduce_animation"
+    const val LEGAL_DISCLAIMER_VERSION = 1
+    const val KEY_LEGAL_DISCLAIMER_VERSION = "legal_disclaimer_accepted_version"
     private const val KEY_ONBOARDING_COMPLETE = "onboarding_complete"
     private const val KEY_HIGH_PERFORMANCE_MODE = "high_performance_mode"
     private const val KEY_PERFORMANCE_REFRESH_RATE = "performance_refresh_rate"

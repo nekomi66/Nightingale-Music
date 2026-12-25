@@ -37,8 +37,17 @@ object DiagnosticReporting {
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun isEnabled(context: Context): Boolean =
-        prefs(context).getBoolean(PREF_KEY_ENABLED, true)
+    fun isEnabled(context: Context): Boolean {
+        val store = prefs(context)
+        val acceptedVersion = store.getInt(
+            com.music.nightingale.data.settings.AppSettings.KEY_LEGAL_DISCLAIMER_VERSION,
+            0,
+        )
+        if (acceptedVersion < com.music.nightingale.data.settings.AppSettings.LEGAL_DISCLAIMER_VERSION) {
+            return false
+        }
+        return store.getBoolean(PREF_KEY_ENABLED, true)
+    }
 
     fun isInitialized(): Boolean = initialized
 
