@@ -153,6 +153,15 @@ object StreamChoice {
     }
 
     /**
+     * Releases all cached stream choices so subsequent resolves fetch fresh
+     * signed URLs (for example after switching networks or waking from long
+     * background idle where IP-bound / short-lived CDN tokens have expired).
+     */
+    fun clearAll() {
+        chosen.clear()
+    }
+
+    /**
      * Called when the bytes behind [mediaId] failed and playback is about to
      * retry the same item.
      *

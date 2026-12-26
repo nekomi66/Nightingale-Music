@@ -194,4 +194,16 @@ object Http {
     val client: OkHttpClient = baseClient.newBuilder()
         .addInterceptor(webDavInterceptor)
         .build()
+
+    /**
+     * Evicts all idle pooled TCP/TLS sockets shared across [baseClient],
+     * [transportClient], [apiClient], and [client].
+     *
+     * Call after network transitions (Wi-Fi ↔ cellular/VPN) or long Doze idle
+     * so retries and fresh stream requests do not hang on half-open sockets
+     * bound to a dead interface.
+     */
+    fun evictIdleConnections() {
+        runCatching { baseClient.connectionPool.evictAll() }
+    }
 }

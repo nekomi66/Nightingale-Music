@@ -9,6 +9,8 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.media.audiofx.AudioEffect
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.widget.Toast
 import android.os.Bundle
@@ -1102,6 +1104,7 @@ class PlaybackService : MediaLibraryService() {
             // pause the listener asked for from one another app imposed, and
             // [Player] does not keep the answer around to be asked later.
             partySync?.onPlayWhenReadyChanged(playWhenReady, reason)
+            player?.let(::updateBufferingWatchdog)
         }
 
         /**
@@ -1240,6 +1243,7 @@ class PlaybackService : MediaLibraryService() {
             // The player this fired on, which is by definition the one the
             // session is currently pointed at.
             val exoPlayer = player ?: return
+            updateBufferingWatchdog(exoPlayer)
             if (state == Player.STATE_ENDED) {
                 SleepTimer.cancel()
                 // The queue ran dry, so no transition will ever close the last
@@ -1482,6 +1486,8 @@ class PlaybackService : MediaLibraryService() {
         localBitrateCache.clear()
         measuredBitrateCache.clear()
         QualityUpgrade.forgetLastSession()
+
+        registerNetworkSwitchMonitor()
 
         setMediaNotificationProvider(
             com.music.nightingale.playback.harmony.HarmonyMediaNotificationProvider(
@@ -2147,6 +2153,7 @@ class PlaybackService : MediaLibraryService() {
         lockedTransport = { playing -> partySync?.onLockedTransport(playing) == true },
         cast = speakers,
         onShuffleRequest = ::toggleShuffleFromSession,
+        onPlayResume = ::healStuckPlaybackOnUserPlay,
     ) { lastPublishedSubtitle }
 
     /**
@@ -4725,6 +4732,209 @@ class PlaybackService : MediaLibraryService() {
      */
     private var retryingMediaId: String? = null
 
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallbackRegistered = false
+    @Volatile private var lastActiveNetwork: Network? = null
+    @Volatile private var networkWasLost = false
+    private var bufferingStartedAtMs: Long = 0L
+    private var bufferingWatchedMediaId: String? = null
+    private var bufferingWatchdogJob: Job? = null
+    private val bufferingStallRetries = mutableMapOf<String, Int>()
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            val previous = lastActiveNetwork
+            val switchedOrReconnected = (previous != null && previous != network) || networkWasLost
+            lastActiveNetwork = network
+            networkWasLost = false
+            if (!switchedOrReconnected) return
+
+            // Evict dead half-open sockets bound to the previous interface and
+            // drop IP-bound / stale signed CDN URLs before ExoPlayer retries.
+            Http.evictIdleConnections()
+            StreamChoice.clearAll()
+
+            scope.launch {
+                recoveries.clear()
+                bufferingStallRetries.clear()
+                val exoPlayer = player ?: return@launch
+                if (speakers.active) return@launch
+                if (exoPlayer.currentMediaItem == null) return@launch
+                val stuck = exoPlayer.playbackState == Player.STATE_BUFFERING ||
+                    exoPlayer.playbackState == Player.STATE_IDLE ||
+                    exoPlayer.playerError != null
+                if (exoPlayer.playWhenReady && stuck) {
+                    softReloadCurrentTrack(
+                        exoPlayer = exoPlayer,
+                        reason = "network_switched",
+                        forceResetAttempts = true,
+                    )
+                }
+            }
+        }
+
+        override fun onLost(network: Network) {
+            if (lastActiveNetwork == network) {
+                networkWasLost = true
+            }
+            Http.evictIdleConnections()
+        }
+    }
+
+    private fun registerNetworkSwitchMonitor() {
+        if (networkCallbackRegistered) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        connectivityManager = cm
+        lastActiveNetwork = runCatching { cm.activeNetwork }.getOrNull()
+        runCatching {
+            cm.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterNetworkSwitchMonitor() {
+        if (!networkCallbackRegistered) return
+        runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
+        networkCallbackRegistered = false
+    }
+
+    /**
+     * Recovers a track stuck in endless buffering or IDLE (after network switch
+     * or long Doze/background idle) by evicting stale OkHttp sockets, dropping
+     * expired [StreamChoice] URLs, discarding any incomplete cached bytes, and
+     * re-preparing ExoPlayer at the current position.
+     */
+    private fun softReloadCurrentTrack(
+        exoPlayer: ExoPlayer,
+        reason: String,
+        forceResetAttempts: Boolean,
+    ) {
+        val item = exoPlayer.currentMediaItem ?: return
+        val mediaId = item.mediaId
+        val uri = item.localConfiguration?.uri
+        val isLocal = mediaId.startsWith("content://") ||
+            mediaId.startsWith("file://") ||
+            uri?.scheme == "content" ||
+            uri?.scheme == "file"
+        if (isLocal && exoPlayer.playbackState != Player.STATE_IDLE && exoPlayer.playerError == null) {
+            return
+        }
+        val index = exoPlayer.currentMediaItemIndex
+        val position = exoPlayer.currentPosition.coerceAtLeast(0L)
+        if (forceResetAttempts) {
+            recoveries.remove(mediaId)
+            bufferingStallRetries.remove(mediaId)
+        }
+        Http.evictIdleConnections()
+        StreamChoice.forget(mediaId)
+        uri?.getQueryParameter("v")?.let(StreamChoice::forget)
+        QualityUpgrade.forget(mediaId)
+        TrackLog.w(
+            "夜莺音乐",
+            "soft-reloading $mediaId at ${position}ms (reason=$reason)",
+            about = mediaId,
+        )
+        scope.launch(TrackLog.about(mediaId)) {
+            if (!isLocal && uri != null) {
+                withContext(Dispatchers.IO) {
+                    AudioCache.discard(uri, keepComplete = true)
+                }
+            }
+            withContext(Dispatchers.Main) {
+                val active = this@PlaybackService.player ?: return@withContext
+                if (active !== exoPlayer) return@withContext
+                if (active.currentMediaItem?.mediaId != mediaId) return@withContext
+                retryingMediaId = mediaId
+                active.seekTo(index, position)
+                active.prepare()
+                active.playWhenReady = true
+            }
+        }
+    }
+
+    /**
+     * Watches for prolonged `STATE_BUFFERING` stalls (typical after long
+     * background Doze or silent network drops where sockets hang without
+     * firing an error) and automatically triggers [softReloadCurrentTrack].
+     */
+    private fun updateBufferingWatchdog(exoPlayer: ExoPlayer) {
+        if (exoPlayer.playbackState == Player.STATE_BUFFERING &&
+            exoPlayer.playWhenReady &&
+            !speakers.active
+        ) {
+            val watchedMediaId = exoPlayer.currentMediaItem?.mediaId ?: return
+            if (bufferingWatchedMediaId != watchedMediaId) {
+                bufferingWatchedMediaId = watchedMediaId
+                bufferingStartedAtMs = SystemClock.elapsedRealtime()
+                bufferingWatchdogJob?.cancel()
+                bufferingWatchdogJob = null
+            } else if (bufferingStartedAtMs == 0L) {
+                bufferingStartedAtMs = SystemClock.elapsedRealtime()
+            }
+            if (bufferingWatchdogJob?.isActive != true) {
+                val startPos = exoPlayer.currentPosition
+                bufferingWatchdogJob = scope.launch {
+                    delay(BUFFERING_STALL_TIMEOUT_MS)
+                    val p = this@PlaybackService.player ?: return@launch
+                    if (p.currentMediaItem?.mediaId != watchedMediaId) return@launch
+                    if (p.playbackState == Player.STATE_BUFFERING &&
+                        p.playWhenReady &&
+                        !speakers.active &&
+                        p.currentPosition == startPos
+                    ) {
+                        val stallAttempts = bufferingStallRetries.getOrDefault(watchedMediaId, 0) + 1
+                        if (stallAttempts <= MAX_BUFFERING_STALL_RETRIES) {
+                            bufferingStallRetries[watchedMediaId] = stallAttempts
+                            bufferingStartedAtMs = SystemClock.elapsedRealtime()
+                            softReloadCurrentTrack(
+                                exoPlayer = p,
+                                reason = "buffering_stall_$stallAttempts",
+                                forceResetAttempts = false,
+                            )
+                        } else {
+                            TrackLog.w(
+                                "夜莺音乐",
+                                "$watchedMediaId stalled in buffering after $MAX_BUFFERING_STALL_RETRIES reloads; awaiting user play or network recovery",
+                                about = watchedMediaId,
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            bufferingStartedAtMs = 0L
+            bufferingWatchedMediaId = null
+            bufferingWatchdogJob?.cancel()
+            bufferingWatchdogJob = null
+            if (exoPlayer.playbackState == Player.STATE_READY) {
+                exoPlayer.currentMediaItem?.mediaId?.let { bufferingStallRetries.remove(it) }
+            }
+        }
+    }
+
+    /**
+     * Invoked when the user explicitly presses Play from the app, notification,
+     * widget, or headset. If the player was parked in `STATE_IDLE`, holding a
+     * stale error, or stuck in `STATE_BUFFERING` after background idle, performs
+     * a full socket/URL reset and re-prepares instead of leaving it spinning.
+     */
+    private fun healStuckPlaybackOnUserPlay(p: Player): Boolean {
+        val exoPlayer = (p as? ExoPlayer) ?: player ?: return false
+        if (exoPlayer.currentMediaItem == null) return false
+        val isIdle = exoPlayer.playbackState == Player.STATE_IDLE
+        val hasError = exoPlayer.playerError != null
+        val stalledBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING &&
+            bufferingStartedAtMs > 0L &&
+            (SystemClock.elapsedRealtime() - bufferingStartedAtMs) >= USER_PLAY_STALL_THRESHOLD_MS
+        if (!isIdle && !hasError && !stalledBuffering) return false
+        softReloadCurrentTrack(
+            exoPlayer = exoPlayer,
+            reason = "user_play_heal",
+            forceResetAttempts = true,
+        )
+        return true
+    }
+
     /**
      * Media3's retry budget, with one thing added: a load error that cannot
      * succeed on a second attempt does not get one.
@@ -5003,6 +5213,9 @@ class PlaybackService : MediaLibraryService() {
         // Read now, not after the delay: it describes the failure, and the
         // connection may be back by then.
         val networkFault = isNetworkFault(error)
+        if (networkFault) {
+            Http.evictIdleConnections()
+        }
         scope.launch(TrackLog.about(mediaId)) {
             // Long enough for the released source to let go of the cache keys
             // about to be removed, short enough to read as a stutter.
@@ -8925,6 +9138,9 @@ class PlaybackService : MediaLibraryService() {
         // swipe-away, so a widget left on the home screen would sit there with a
         // pause glyph on a service that no longer exists.
         publishWidgetState(playing = false)
+        unregisterNetworkSwitchMonitor()
+        bufferingWatchdogJob?.cancel()
+        bufferingWatchdogJob = null
         lyricsTickerJob?.cancel()
         lyricsTickerJob = null
         serviceLyricsJob?.cancel()
@@ -9157,6 +9373,8 @@ class PlaybackService : MediaLibraryService() {
         private val onQueueUndoRouteChanged: () -> Unit,
         /** Flips the app's own shuffle — the queue edit in [QueueShuffle]. */
         private val onShuffleRequest: () -> Unit,
+        /** Self-heals stuck IDLE / buffering playback when the user explicitly presses Play. */
+        private val onPlayResume: (Player) -> Boolean = { false },
         private val getSubtitle: () -> String?,
     ) : ForwardingPlayer(player), CastSink {
 
@@ -9479,6 +9697,7 @@ class PlaybackService : MediaLibraryService() {
                 cast.play()
                 return
             }
+            if (onPlayResume(wrappedPlayer)) return
             super.play()
         }
 
@@ -9537,6 +9756,7 @@ class PlaybackService : MediaLibraryService() {
                 if (playWhenReady) cast.play() else cast.pause()
                 return
             }
+            if (playWhenReady && onPlayResume(wrappedPlayer)) return
             super.setPlayWhenReady(playWhenReady)
         }
 
@@ -11095,6 +11315,15 @@ class PlaybackService : MediaLibraryService() {
          * before the same track is asked for again.
          */
         const val RECOVERY_DELAY_MS = 350L
+
+        /** Prolonged buffering without position progress triggers a socket/URL reset. */
+        const val BUFFERING_STALL_TIMEOUT_MS = 12_000L
+
+        /** Cap automatic buffering-stall reloads per track so offline playback does not loop forever. */
+        const val MAX_BUFFERING_STALL_RETRIES = 2
+
+        /** Buffering duration after which an explicit user Play tap forces a fresh reload. */
+        const val USER_PLAY_STALL_THRESHOLD_MS = 3_500L
 
         /** Avoid hammering the radio endpoint while an empty AutoPlay queue heals. */
         const val AUTOPLAY_EMPTY_REFRESH_DELAY_MS = 2_000L

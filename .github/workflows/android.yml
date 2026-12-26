@@ -37,29 +37,28 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Ensure Release v1.51-nightingale Exists
+      - name: Ensure Release v1.52-nightingale Exists
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="v1.51-nightingale"
-          NOTES="Nightingale Music v1.51（开发者：Nekomi · GPL-3.0）
+          TAG="v1.52-nightingale"
+          NOTES="Nightingale Music v1.52（开发者：Nekomi · GPL-3.0）
 
-          ### v1.51 更新亮点
-          - **彻底修复电视版（TV）打开即闪退**：移除与 Android 4.4–16 / R8 混淆冲突的 JVM 版 Sentry SDK，替换为零依赖、API 19 原生兼容的轻量崩溃上报器并加固启动异常防护。
-          - **电视版全面懒加载 & 零 YouTube 残留**：首页与我的歌单全面改为 RecyclerView 懒加载 + 封面复用取消机制，传输层严格拦截 YouTube / Google 域名；新增「探索发现」无限懒加载推荐流、音质标签、网易云红心云同步与 Cloudflare 更新检查。
-          - **修复手机版外部平台歌单封面变黑**：酷狗、汽水、B站等歌单默认自动回填并持久化首曲封面，打开后退出不再黑屏。
-          - **手机版红心收藏云同步**：点击喜欢时自动同步上传至已登录的网易云音乐账号。
+          ### v1.52 更新亮点
+          - **修复切换网络后无法播放**：新增系统网络切换监听，Wi-Fi / 移动网络 / VPN 切换或断网重连时自动清理失效连接池与过期签名直链，并在原进度自动热重载续播。
+          - **彻底修复长挂后台无限重载卡死**：新增 12 秒缓冲假死看门狗与播放键一键自愈机制——从后台返回后若播放器卡在加载中或错误状态，点击播放自动刷新连接与直链并重新加载，不再需要强退重进。
+          - **包含完整电视版与手机端升级**：电视版零依赖崩溃上报修复闪退、全量 RecyclerView 懒加载、零 YouTube 残留与探索发现流；手机版外部歌单首曲默认封面持久化与网易云红心云同步。
 
           ### 多端安装包
           - **Android 手机 / 平板 / 折叠屏（正式签名 Release）**：\`Nightingale-Music-arm64-v8a.apk\` / \`universal\` / \`armeabi-v7a\` / \`x86_64\`（支持超宽屏侧栏、主界面自适应动态流光背景、动态封面、专业智能音效台与内置手表同步）
           - **Android TV 电视版（最低支持 Android 4.4 / API 19，正式签名 Release）**：\`Nightingale-Music-TV-android4.4+.apk\`（纯原生 60 FPS 懒加载引擎，支持遥控器焦点、探索推荐流、扫码登录与全屏同步歌词）
-          - **Windows 桌面端**：\`Nightingale-Music-1.51-windows-x64-setup.exe\`（内置运行环境与解码器，双击直接安装）
-          - **Linux 桌面端**：\`Nightingale-Music-1.51-linux-amd64.deb\`（Debian/Ubuntu/Deepin）、\`Nightingale-Music-1.51-linux-x86_64.pkg.tar.zst\`（Arch Linux / Manjaro / EndeavourOS 原生 \`pacman -U\` 一键安装）与 \`Nightingale-Music-1.51-linux-x86_64.AppImage\`（通用免安装运行）"
+          - **Windows 桌面端**：\`Nightingale-Music-1.52-windows-x64-setup.exe\`（内置运行环境与解码器，双击直接安装）
+          - **Linux 桌面端**：\`Nightingale-Music-1.52-linux-amd64.deb\`（Debian/Ubuntu/Deepin）、\`Nightingale-Music-1.52-linux-x86_64.pkg.tar.zst\`（Arch Linux / Manjaro / EndeavourOS 原生 \`pacman -U\` 一键安装）与 \`Nightingale-Music-1.52-linux-x86_64.AppImage\`（通用免安装运行）"
           if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
             gh release edit "$TAG" -R "${{ github.repository }}" --notes "$NOTES"
           else
             gh release create "$TAG" -R "${{ github.repository }}" \
-              --title "Nightingale Music v1.51" \
+              --title "Nightingale Music v1.52" \
               --notes "$NOTES"
           fi
 
@@ -127,7 +126,7 @@ jobs:
           cp app/build/outputs/apk/prod/release/app-prod-x86_64-release.apk release-apks/Nightingale-Music-x86_64.apk
           cp tv/build/outputs/apk/release/NightingaleTV-release.apk release-apks/Nightingale-Music-TV-android4.4+.apk
           ls -lh release-apks/
-          gh release upload "v1.51-nightingale" release-apks/*.apk --clobber
+          gh release upload "v1.52-nightingale" release-apks/*.apk --clobber
 
   build-windows:
     name: Build & Release Windows Installer (.exe)
@@ -168,9 +167,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path release-windows | Out-Null
           $exe = Get-ChildItem -Path desktop/build/compose/binaries/main/exe -Filter *.exe | Select-Object -First 1
           if (-not $exe) { throw "No Windows .exe installer generated!" }
-          Copy-Item $exe.FullName "release-windows/Nightingale-Music-1.51-windows-x64-setup.exe"
+          Copy-Item $exe.FullName "release-windows/Nightingale-Music-1.52-windows-x64-setup.exe"
           Get-ChildItem release-windows
-          gh release upload "v1.51-nightingale" "release-windows/Nightingale-Music-1.51-windows-x64-setup.exe" --clobber
+          gh release upload "v1.52-nightingale" "release-windows/Nightingale-Music-1.52-windows-x64-setup.exe" --clobber
 
   build-linux:
     name: Build & Release Linux Installers (.deb, .pkg.tar.zst & .AppImage)
@@ -209,7 +208,7 @@ jobs:
           mkdir -p release-linux
           DEB_FILE=$(find desktop/build/compose/binaries/main/deb -maxdepth 1 -name '*.deb' | head -n 1)
           if [ -z "$DEB_FILE" ]; then echo "No .deb generated!"; exit 1; fi
-          cp "$DEB_FILE" release-linux/Nightingale-Music-1.51-linux-amd64.deb
+          cp "$DEB_FILE" release-linux/Nightingale-Music-1.52-linux-amd64.deb
 
           APP_SRC="desktop/build/compose/binaries/main/app/nightingale-music"
           APPDIR="build-appdir"
@@ -238,8 +237,8 @@ jobs:
             "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
           chmod +x appimagetool.AppImage
           ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run "$APPDIR" \
-            release-linux/Nightingale-Music-1.51-linux-x86_64.AppImage
-          chmod +x release-linux/Nightingale-Music-1.51-linux-x86_64.AppImage
+            release-linux/Nightingale-Music-1.52-linux-x86_64.AppImage
+          chmod +x release-linux/Nightingale-Music-1.52-linux-x86_64.AppImage
 
           # Build native Arch Linux .pkg.tar.zst via official makepkg
           ARCH_BUILD="build-arch"
@@ -254,12 +253,12 @@ jobs:
             bash -c 'useradd -m builder && chown -R builder:builder /work && su builder -c "cd /work && makepkg -f --nodeps"'
           ARCH_PKG=$(find "$ARCH_BUILD" -maxdepth 1 -name '*.pkg.tar.zst' | head -n 1)
           if [ -z "$ARCH_PKG" ]; then echo "No Arch .pkg.tar.zst generated!"; exit 1; fi
-          cp "$ARCH_PKG" release-linux/Nightingale-Music-1.51-linux-x86_64.pkg.tar.zst
+          cp "$ARCH_PKG" release-linux/Nightingale-Music-1.52-linux-x86_64.pkg.tar.zst
 
           ls -lh release-linux/
 
-          gh release upload "v1.51-nightingale" \
-            release-linux/Nightingale-Music-1.51-linux-amd64.deb \
-            release-linux/Nightingale-Music-1.51-linux-x86_64.pkg.tar.zst \
-            release-linux/Nightingale-Music-1.51-linux-x86_64.AppImage \
+          gh release upload "v1.52-nightingale" \
+            release-linux/Nightingale-Music-1.52-linux-amd64.deb \
+            release-linux/Nightingale-Music-1.52-linux-x86_64.pkg.tar.zst \
+            release-linux/Nightingale-Music-1.52-linux-x86_64.AppImage \
             --clobber

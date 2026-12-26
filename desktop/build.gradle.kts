@@ -64,8 +64,8 @@ compose.desktop {
         )
 
         // Package builders (especially Windows EXE) require MAJOR.MINOR.BUILD,
-        // while the shared Android/desktop versionName may be "1.51".
-        val desktopVersion = ((rootProject.extra["nightingaleVersionName"] as? String) ?: "1.51").let { raw ->
+        // while the shared Android/desktop versionName may be "1.52".
+        val desktopVersion = ((rootProject.extra["nightingaleVersionName"] as? String) ?: "1.52").let { raw ->
             val parts = raw.split('.')
             if (parts.size >= 3) raw else raw + ".0".repeat(3 - parts.size)
         }

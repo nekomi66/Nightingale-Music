@@ -1034,6 +1034,7 @@ private fun NightingaleApp(
             else -> likeStatuses[song.videoId] ?: LikeStatus.INDIFFERENT
         }
     }
+    val scope = rememberCoroutineScope()
     val toggleLikeOf: (Song) -> Unit = { song ->
         if (song.localUri != null || !signedIn) {
             val liked = OfflinePlaylists.toggleLike(song)
@@ -1429,8 +1430,6 @@ private fun NightingaleApp(
             BottomTab(searchLabel, NightingaleIcons.TabSearch),
         )
     }
-
-    val scope = rememberCoroutineScope()
 
     // Copies tracks to the WebDAV server, leaving the local files alone.
     // A clash suspends the batch on WebDavUploads.conflict until the dialog
