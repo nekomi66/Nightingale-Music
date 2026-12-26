@@ -112,7 +112,10 @@ object AppUpdateChecker {
             .build()
     }
 
-    private const val DOWNLOAD_THREADS = 32
+    private const val CLOUDFLARE_DOWNLOAD_BASE = "https://music.7319520.xyz/dl"
+    internal const val CLOUDFLARE_DOWNLOAD_THREADS = 2
+    internal const val GITHUB_DOWNLOAD_THREADS = 32
+    private const val DOWNLOAD_THREADS = GITHUB_DOWNLOAD_THREADS
     private const val MIN_SEGMENTED_BYTES = 2L * 1024 * 1024
 
     /** Where this update's APK download currently stands, for the dialog's progress row. */
@@ -273,20 +276,89 @@ object AppUpdateChecker {
             !tail.contains('_')
     }
 
+    internal data class CandidateRoute(
+        val label: String,
+        val url: String,
+        val maxThreads: Int,
+        val priority: Int,
+    )
+
     private data class DownloadRoute(
         val label: String,
         val url: String,
         val supportsRange: Boolean,
         val totalBytes: Long?,
         val latencyMs: Long,
+        val maxThreads: Int,
+        val priority: Int,
     )
 
-    private fun candidateDownloadRoutes(originalUrl: String): List<Pair<String, String>> {
-        val routes = mutableListOf("GitHub 直连" to originalUrl)
+    /**
+     * Maps a GitHub release asset URL for `nekomi66/Nightingale-Music` to the
+     * custom Cloudflare Worker edge proxy (`https://music.7319520.xyz/dl/<tag>/<file>`).
+     * Falls back to the latest shortcut path if the URL carries only a recognized APK filename.
+     */
+    internal fun cloudflareMirrorUrl(originalUrl: String): String? {
+        val marker = "/nekomi66/Nightingale-Music/releases/download/"
+        val idx = originalUrl.indexOf(marker, ignoreCase = true)
+        if (idx >= 0) {
+            val tail = originalUrl.substring(idx + marker.length).trimStart('/')
+            val slash = tail.indexOf('/')
+            if (slash > 0 && slash < tail.lastIndex) {
+                val tag = tail.substring(0, slash)
+                val filename = tail.substring(slash + 1).substringBefore('?')
+                if (tag.isNotBlank() && filename.isNotBlank()) {
+                    return "$CLOUDFLARE_DOWNLOAD_BASE/$tag/$filename"
+                }
+            }
+        }
+        val filename = originalUrl.substringAfterLast('/').substringBefore('?')
+        val shortcut = when {
+            filename.contains("TV", ignoreCase = true) -> "tv"
+            filename.contains("arm64-v8a", ignoreCase = true) -> "android"
+            filename.contains("armeabi-v7a", ignoreCase = true) -> "android-armv7"
+            filename.contains("universal", ignoreCase = true) -> "android-universal"
+            filename.contains("x86_64", ignoreCase = true) -> "android-x86_64"
+            else -> null
+        } ?: return null
+        return "$CLOUDFLARE_DOWNLOAD_BASE/$shortcut"
+    }
+
+    internal fun candidateDownloadRoutes(originalUrl: String): List<CandidateRoute> {
+        val routes = mutableListOf<CandidateRoute>()
+        cloudflareMirrorUrl(originalUrl)?.let { cfUrl ->
+            routes += CandidateRoute(
+                label = "Cloudflare 边缘加速",
+                url = cfUrl,
+                maxThreads = CLOUDFLARE_DOWNLOAD_THREADS,
+                priority = 0,
+            )
+        }
+        routes += CandidateRoute(
+            label = "GitHub 直连",
+            url = originalUrl,
+            maxThreads = GITHUB_DOWNLOAD_THREADS,
+            priority = 1,
+        )
         if (originalUrl.startsWith("https://github.com/", ignoreCase = true)) {
-            routes += "加速节点 A" to "https://ghfast.top/$originalUrl"
-            routes += "加速节点 B" to "https://gh-proxy.com/$originalUrl"
-            routes += "加速节点 C" to "https://ghproxy.net/$originalUrl"
+            routes += CandidateRoute(
+                label = "GitHub 备选节点 A",
+                url = "https://ghfast.top/$originalUrl",
+                maxThreads = GITHUB_DOWNLOAD_THREADS,
+                priority = 1,
+            )
+            routes += CandidateRoute(
+                label = "GitHub 备选节点 B",
+                url = "https://gh-proxy.com/$originalUrl",
+                maxThreads = GITHUB_DOWNLOAD_THREADS,
+                priority = 1,
+            )
+            routes += CandidateRoute(
+                label = "GitHub 备选节点 C",
+                url = "https://ghproxy.net/$originalUrl",
+                maxThreads = GITHUB_DOWNLOAD_THREADS,
+                priority = 1,
+            )
         }
         return routes
     }
@@ -294,12 +366,12 @@ object AppUpdateChecker {
     private suspend fun probeFastestRoutes(originalUrl: String, knownSize: Long?): List<DownloadRoute> =
         kotlinx.coroutines.coroutineScope {
             val candidates = candidateDownloadRoutes(originalUrl)
-            val jobs = candidates.map { (label, candidateUrl) ->
+            val jobs = candidates.map { candidate ->
                 async(Dispatchers.IO) {
                     val started = System.nanoTime()
                     runCatching {
                         val req = Request.Builder()
-                            .url(candidateUrl)
+                            .url(candidate.url)
                             .header("Range", "bytes=0-0")
                             .build()
                         updateProbeClient.newCall(req).execute().use { resp ->
@@ -317,29 +389,51 @@ object AppUpdateChecker {
                             val supportsRange = resp.code == 206 ||
                                 resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
                             DownloadRoute(
-                                label = label,
+                                label = candidate.label,
                                 url = resp.request.url.toString(),
                                 supportsRange = supportsRange && total != null && total >= MIN_SEGMENTED_BYTES,
                                 totalBytes = total,
                                 latencyMs = elapsedMs,
+                                maxThreads = candidate.maxThreads,
+                                priority = candidate.priority,
                             )
                         }
                     }.getOrNull()
                 }
             }
-            val probed = jobs.mapNotNull { it.await() }.sortedBy { it.latencyMs }
+            // Prefer Cloudflare edge proxy (priority 0, 2 threads) by default; fall back to
+            // fastest GitHub route (priority 1, 32 threads) if Cloudflare is unreachable or fails.
+            val probed = jobs.mapNotNull { it.await() }
+                .sortedWith(compareBy<DownloadRoute> { it.priority }.thenBy { it.latencyMs })
             if (probed.isNotEmpty()) {
                 probed
             } else {
-                listOf(
-                    DownloadRoute(
-                        label = "GitHub 直连",
-                        url = originalUrl,
-                        supportsRange = false,
-                        totalBytes = knownSize,
-                        latencyMs = 0L,
-                    ),
-                )
+                buildList {
+                    cloudflareMirrorUrl(originalUrl)?.let { cfUrl ->
+                        add(
+                            DownloadRoute(
+                                label = "Cloudflare 边缘加速",
+                                url = cfUrl,
+                                supportsRange = false,
+                                totalBytes = knownSize,
+                                latencyMs = 0L,
+                                maxThreads = CLOUDFLARE_DOWNLOAD_THREADS,
+                                priority = 0,
+                            ),
+                        )
+                    }
+                    add(
+                        DownloadRoute(
+                            label = "GitHub 直连",
+                            url = originalUrl,
+                            supportsRange = false,
+                            totalBytes = knownSize,
+                            latencyMs = 0L,
+                            maxThreads = GITHUB_DOWNLOAD_THREADS,
+                            priority = 1,
+                        ),
+                    )
+                }
             }
         }
 
@@ -524,12 +618,13 @@ object AppUpdateChecker {
                 if (target.exists()) target.delete()
                 val attempt = runCatching {
                     val total = route.totalBytes ?: info.apkSize
+                    val routeThreads = route.maxThreads.coerceIn(2, DOWNLOAD_THREADS)
                     if (route.supportsRange && total != null && total >= MIN_SEGMENTED_BYTES) {
                         _download.value = DownloadState.Downloading(
                             0f,
-                            "${route.label} (${route.latencyMs}ms) · 32 线程加速中…",
+                            "${route.label} (${route.latencyMs}ms) · ${routeThreads} 线程加速中…",
                         )
-                        downloadSegmented(route, target, total, DOWNLOAD_THREADS)
+                        downloadSegmented(route, target, total, routeThreads)
                     } else {
                         _download.value = DownloadState.Downloading(
                             0f,

@@ -31,6 +31,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -3113,10 +3117,40 @@ private fun NightingaleApp(
                             (this as? AppDestination.Route)?.entry?.route is AppRoute.LibraryShowAll
                         val libraryShowAllSwap = (initial.isShowAll() && target == libraryTab) ||
                             (target.isShowAll() && initial == libraryTab)
-                        if (tabSwap || libraryShowAllSwap) {
-                            EnterTransition.None togetherWith ExitTransition.None
-                        } else {
-                            fadeIn(tween(180)) togetherWith fadeOut(tween(180))
+                        val easing = PageTransitionEasing
+                        when {
+                            reducePlayerMotion -> {
+                                fadeIn(tween(140, easing = easing)) togetherWith
+                                    fadeOut(tween(120, easing = easing))
+                            }
+                            tabSwap -> {
+                                val dir = if ((target as AppDestination.Tab).index >= (initial as AppDestination.Tab).index) 1 else -1
+                                (fadeIn(tween(220, easing = easing)) +
+                                    slideInHorizontally(tween(240, easing = easing)) { (it / 24) * dir }) togetherWith
+                                    (fadeOut(tween(150, easing = easing)) +
+                                        slideOutHorizontally(tween(180, easing = easing)) { -(it / 28) * dir })
+                            }
+                            libraryShowAllSwap -> {
+                                (fadeIn(tween(220, easing = easing)) +
+                                    scaleIn(tween(240, easing = easing), initialScale = 0.985f)) togetherWith
+                                    fadeOut(tween(160, easing = easing))
+                            }
+                            else -> {
+                                val isPop = target is AppDestination.Tab && initial !is AppDestination.Tab
+                                if (isPop) {
+                                    (fadeIn(tween(240, easing = easing)) +
+                                        slideInHorizontally(tween(280, easing = easing)) { -it / 14 }) togetherWith
+                                        (fadeOut(tween(180, easing = easing)) +
+                                            slideOutHorizontally(tween(260, easing = easing)) { it / 6 } +
+                                            scaleOut(tween(260, easing = easing), targetScale = 0.985f))
+                                } else {
+                                    (fadeIn(tween(260, easing = easing)) +
+                                        slideInHorizontally(tween(300, easing = easing)) { it / 6 } +
+                                        scaleIn(tween(300, easing = easing), initialScale = 0.985f)) togetherWith
+                                        (fadeOut(tween(190, easing = easing)) +
+                                            slideOutHorizontally(tween(260, easing = easing)) { -it / 14 })
+                                }
+                            }
                         }
                     },
                     modifier = if (glassActive) Modifier.nestedScroll(navBarScroll) else Modifier,
@@ -6281,6 +6315,9 @@ private val explainedDownloadExclusions = java.util.Collections.synchronizedSet(
 
 /** UIKit's sheet curve: leaves at once, settles long — a sheet let go of, not pushed. */
 private val OnboardingDismissEasing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f)
+
+/** Fluid emphasized-decelerate curve for tab switches and page push/pop transitions. */
+private val PageTransitionEasing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 
 private fun tween(durationMillis: Int) =
     androidx.compose.animation.core.tween<Float>(durationMillis)
