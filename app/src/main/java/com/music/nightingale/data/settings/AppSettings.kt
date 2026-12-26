@@ -2531,7 +2531,7 @@ object AppSettings {
     private const val KEY_LISTEN_TOGETHER_BUTTON = "show_listen_together_button"
     private const val KEY_CACHE_LIMIT = "audio_cache_limit_bytes"
     private const val KEY_REDUCE_ANIMATION = "reduce_animation"
-    const val LEGAL_DISCLAIMER_VERSION = 1
+    const val LEGAL_DISCLAIMER_VERSION = 2
     const val KEY_LEGAL_DISCLAIMER_VERSION = "legal_disclaimer_accepted_version"
     private const val KEY_ONBOARDING_COMPLETE = "onboarding_complete"
     private const val KEY_HIGH_PERFORMANCE_MODE = "high_performance_mode"

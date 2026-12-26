@@ -135,6 +135,11 @@ fun LegalDisclaimerDialog(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     DisclaimerClause(
+                        title = stringResource(R.string.legal_disclaimer_distribution_notice_title),
+                        body = stringResource(R.string.legal_disclaimer_distribution_notice_body),
+                        highlighted = true,
+                    )
+                    DisclaimerClause(
                         title = stringResource(R.string.legal_disclaimer_clause_1_title),
                         body = stringResource(R.string.legal_disclaimer_clause_1_body),
                     )
@@ -243,24 +248,32 @@ fun LegalDisclaimerDialog(
 private fun DisclaimerClause(
     title: String,
     body: String,
+    highlighted: Boolean = false,
 ) {
+    val bgColor = if (highlighted) Color(0xFFE53935).copy(alpha = 0.16f) else Color.White.copy(alpha = 0.04f)
+    val borderMod = if (highlighted) {
+        Modifier.border(1.dp, Color(0xFFFF5252).copy(alpha = 0.72f), RoundedCornerShape(12.dp))
+    } else {
+        Modifier
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(Color.White.copy(alpha = 0.04f))
+            .background(bgColor)
+            .then(borderMod)
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
         Text(
             text = title,
-            color = Color.White,
+            color = if (highlighted) Color(0xFFFF6B6B) else Color.White,
             fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
+            fontWeight = FontWeight.Bold,
         )
         Spacer(Modifier.height(4.dp))
         Text(
             text = body,
-            color = Color.White.copy(alpha = 0.78f),
+            color = if (highlighted) Color(0xFFFFCDD2) else Color.White.copy(alpha = 0.78f),
             fontSize = 12.sp,
             lineHeight = 18.sp,
         )

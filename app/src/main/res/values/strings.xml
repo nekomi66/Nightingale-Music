@@ -1433,6 +1433,8 @@
     <string name="legal_disclaimer_clause_4_body">Anonymous crash diagnostics (Sentry) are only initialized after you accept these terms, strip personal/request data before sending, and can be turned off at any time in Settings.</string>
     <string name="legal_disclaimer_clause_5_title">5. Copyright Takedown &amp; DMCA Contact</string>
     <string name="legal_disclaimer_clause_5_body">If you are a rights holder and believe any code or integration in this open-source project infringes your rights, please contact the maintainers via the GitHub repository Issues or Security channel for prompt removal.</string>
+    <string name="legal_disclaimer_distribution_notice_title">🔴 Important Notice: Distribution &amp; Promotion Courtesy (GPL-3.0)</string>
+    <string name="legal_disclaimer_distribution_notice_body">Before distributing or promoting this software, it is strongly recommended to contact support@7319520.xyz first.\n\n(Note: This is a voluntary community courtesy recommendation only and imposes no additional restriction beyond GNU GPL-3.0; all rights granted under GPL-3.0 remain unaffected.)</string>
     <string name="legal_disclaimer_checkbox">I have read and understood all terms above, and agree to use this app solely for lawful, non-commercial personal purposes.</string>
     <string name="legal_disclaimer_decline">Decline &amp; Exit</string>
     <string name="legal_disclaimer_accept">Agree &amp; Continue</string>

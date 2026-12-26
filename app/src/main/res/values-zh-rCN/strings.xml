@@ -1330,6 +1330,8 @@
     <string name="legal_disclaimer_clause_4_body">匿名崩溃诊断（Sentry）仅在您同意本声明后才会初始化，上报前会剥离用户标识与请求上下文，您可随时在「设置」中将其关闭。</string>
     <string name="legal_disclaimer_clause_5_title">5. 权利人投诉与下架通道</string>
     <string name="legal_disclaimer_clause_5_body">如版权方或权利人认为本项目存在任何侵权或不当集成，请通过 GitHub 仓库 Issues 或 Security 渠道联系维护者，我们将在核实后第一时间配合移除相关代码或功能。</string>
+    <string name="legal_disclaimer_distribution_notice_title">🔴 重要提示：分发与宣传联系建议（遵守 GPL-3.0）</string>
+    <string name="legal_disclaimer_distribution_notice_body">任何分发和宣传建议先通过 support@7319520.xyz 支持邮箱发送，之后再宣传和分发。\n\n（注：本提示仅为社区礼仪与协作建议，不构成 GPL-3.0 协议第 7 条之外的附加限制，亦不影响您依法享有的 GPL-3.0 全部自由权利。）</string>
     <string name="legal_disclaimer_checkbox">我已仔细阅读并充分理解上述全部条款，承诺仅用于个人合法学习与非商业用途，并自行承担使用风险。</string>
     <string name="legal_disclaimer_decline">不同意并退出</string>
     <string name="legal_disclaimer_accept">同意并继续</string>

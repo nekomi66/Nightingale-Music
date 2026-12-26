@@ -130,6 +130,25 @@ class TvMainActivity : AppCompatActivity(), TvPlaybackListener {
 
         switchSection(TvSection.HOME)
         navViews[TvSection.HOME]?.requestFocus()
+        showDistributionCourtesyNoticeIfNeeded()
+    }
+
+    private fun showDistributionCourtesyNoticeIfNeeded() {
+        val prefs = getSharedPreferences("nightingale_tv_prefs", MODE_PRIVATE)
+        if (prefs.getBoolean("distribution_notice_v1_seen", false)) return
+        runCatching {
+            android.app.AlertDialog.Builder(this)
+                .setTitle("🔴 重要提示：分发与宣传联系建议（GPL-3.0）")
+                .setMessage(
+                    "任何分发和宣传建议先通过 support@7319520.xyz 支持邮箱发送，之后再宣传和分发。\n\n" +
+                        "（注：本提示仅为社区礼仪与协作建议，不构成 GPL-3.0 协议第 7 条之外的附加限制，亦不影响您依法享有的 GPL-3.0 全部自由权利。）",
+                )
+                .setPositiveButton("我知道了") { _, _ ->
+                    prefs.edit().putBoolean("distribution_notice_v1_seen", true).apply()
+                }
+                .setCancelable(true)
+                .show()
+        }
     }
 
     override fun onDestroy() {
