@@ -622,6 +622,124 @@ object TvDomesticBackend {
         TvSessionStore.neteaseNickname = profile.optString("nickname", "网易云用户")
     }
 
+    /**
+     * Lazy-loaded paginated multi-source Explore feed for TV (NetEase + Kugou rotating charts/new songs).
+     */
+    suspend fun fetchExploreBatch(page: Int, seenIds: Set<String> = emptySet()): List<TvTrack> =
+        withContext(Dispatchers.IO) {
+            val safePage = page.coerceAtLeast(1)
+            val chartIds = listOf("3778678", "19723756", "3779629", "2884035")
+            val chartId = chartIds[(safePage - 1) % chartIds.size]
+            val kugouRanks = intArrayOf(6666, 8888, 31308, 37361)
+            val kugouRank = kugouRanks[(safePage - 1) % kugouRanks.size]
+            val kugouPage = ((safePage - 1) / kugouRanks.size) + 1
+
+            val (neList, kgList) = coroutineScope {
+                val ne = async {
+                    withTimeoutOrNull(6_500L) {
+                        val all = fetchPlaylistTracks(chartId)
+                        val offset = (((safePage - 1) / chartIds.size) * 20)
+                        if (all.size > offset) all.drop(offset).take(20) else all.shuffled().take(20)
+                    }.orEmpty()
+                }
+                val kg = async {
+                    withTimeoutOrNull(6_500L) {
+                        val url = "http://mobilecdnbj.kugou.com/api/v3/rank/song" +
+                            "?version=9108&ranktype=1&plat=0&pagesize=20&area_code=1&page=$kugouPage&rankid=$kugouRank&with_res_tag=0"
+                        val json = getJson(url, referer = "https://www.kugou.com/")
+                        val info = json?.optJSONObject("data")?.optJSONArray("info") ?: return@withTimeoutOrNull emptyList()
+                        buildList {
+                            for (i in 0 until info.length()) {
+                                val o = info.optJSONObject(i) ?: continue
+                                val hash = o.optString("hash")
+                                if (hash.isBlank()) continue
+                                val rawName = o.optString("filename")
+                                val parts = rawName.split(" - ", limit = 2)
+                                val artist = o.optString("singername").ifBlank {
+                                    if (parts.size == 2) parts[0].trim() else "未知歌手"
+                                }
+                                val title = o.optString("songname").ifBlank {
+                                    if (parts.size == 2) parts[1].trim() else rawName
+                                }
+                                if (title.isBlank()) continue
+                                val cover = o.optString("album_sizable_cover")
+                                    .replace("{size}", "400")
+                                    .let(::fixHttps)
+                                add(
+                                    TvTrack(
+                                        id = "kg_$hash",
+                                        title = title,
+                                        artist = artist,
+                                        album = o.optString("remark"),
+                                        coverUrl = cover,
+                                        durationMs = o.optLong("duration", 0L) * 1000L,
+                                        source = "kugou",
+                                        kugouHash = hash,
+                                    ),
+                                )
+                            }
+                        }
+                    }.orEmpty()
+                }
+                ne.await() to kg.await()
+            }
+
+            val out = ArrayList<TvTrack>(30)
+            val seen = HashSet<String>(seenIds)
+            val maxLen = maxOf(neList.size, kgList.size)
+            for (i in 0 until maxLen) {
+                neList.getOrNull(i)?.let { t ->
+                    if (seen.add(t.id)) out += t
+                }
+                kgList.getOrNull(i)?.let { t ->
+                    if (seen.add(t.id)) out += t
+                }
+            }
+            if (out.isEmpty()) (neList + kgList).shuffled().take(20) else out
+        }
+
+    /**
+     * Syncs a favorite (heart/like) toggle to the logged-in NetEase Cloud Music account.
+     */
+    suspend fun syncNeteaseFavorite(track: TvTrack, like: Boolean): Boolean = withContext(Dispatchers.IO) {
+        if (!TvSessionStore.isLoggedIn) return@withContext false
+        val songId = if (track.source == "netease" && track.id.all(Char::isDigit)) {
+            track.id
+        } else {
+            runCatching {
+                val q = URLEncoder.encode("${track.title} ${track.artist}".trim(), "UTF-8")
+                val search = getJson("https://music.163.com/api/cloudsearch/pc?s=$q&type=1&limit=1")
+                search?.optJSONObject("result")?.optJSONArray("songs")?.optJSONObject(0)?.optLong("id", 0L)
+                    ?.takeIf { it > 0L }?.toString()
+            }.getOrNull()
+        } ?: return@withContext false
+
+        val res = postWeapi(
+            "/weapi/radio/like",
+            JSONObject()
+                .put("alg", "itembased")
+                .put("trackId", songId)
+                .put("like", like)
+                .put("time", 3),
+        )
+        res?.optInt("code", -1) == 200
+    }
+
+    /**
+     * Checks latest Nightingale Music release version for TV and returns
+     * `(versionName, cloudflareDownloadUrl)`.
+     */
+    suspend fun checkLatestTvRelease(): Pair<String, String>? = withContext(Dispatchers.IO) {
+        val json = getJson(
+            "https://api.github.com/repos/nekomi66/Nightingale-Music/releases/latest",
+            referer = "https://github.com/",
+        ) ?: return@withContext null
+        val tag = json.optString("tag_name").trim()
+        if (tag.isBlank()) return@withContext null
+        val ver = tag.removePrefix("v").removeSuffix("-nightingale")
+        ver to "https://music.7319520.xyz/dl/tv"
+    }
+
     private fun parseNeteaseTrack(o: JSONObject): TvTrack? {
         val id = o.optLong("id", 0L)
         if (id <= 0L) return null

@@ -1115,6 +1115,23 @@ object NeteaseClient {
         )
     }
 
+    /** Likes or unlikes a track on the logged-in NetEase Cloud Music account. */
+    suspend fun likeSong(songId: Long, like: Boolean): Boolean = withContext(Dispatchers.IO) {
+        if (!NeteaseCookieStore.isLoggedIn || songId <= 0L) return@withContext false
+        runCatching {
+            val body = postWeApi(
+                "https://music.163.com/weapi/radio/like",
+                mapOf(
+                    "alg" to "itembased",
+                    "trackId" to songId,
+                    "like" to like,
+                    "time" to 3,
+                ),
+            )
+            JSONObject(body).optInt("code", -1) == 200
+        }.getOrDefault(false)
+    }
+
     private fun postWeApi(url: String, payload: Map<String, Any>): String {
         val cookies = NeteaseCookieStore.effectiveCookies()
         val csrf = cookies["__csrf"].orEmpty()

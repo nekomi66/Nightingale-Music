@@ -55,6 +55,8 @@ object TvImageLoader {
         }
         target.setImageDrawable(null)
         executor.execute {
+            // Lazy cancellation: if the RecyclerView recycled this ImageView before a worker picked it up, skip network fetch.
+            if (target.tag != url) return@execute
             val bmp = fetchAndDecode(url, sizePx, cornerRadiusPx) ?: return@execute
             cache.put(key, bmp)
             mainHandler.post {
@@ -70,7 +72,7 @@ object TvImageLoader {
         return runCatching {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "NightingaleTV/1.47")
+                .header("User-Agent", "NightingaleTV/${BuildConfig.VERSION_NAME}")
                 .build()
             val bytes = TvHttp.client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null

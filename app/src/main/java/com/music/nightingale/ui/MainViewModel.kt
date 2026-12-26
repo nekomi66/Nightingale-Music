@@ -2974,6 +2974,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                 }
                                 if (thumbnailUrl == null) artwork = header.thumbnailUrl
                             }
+                            val resolvedCover = (page.header?.thumbnailUrl ?: page.songs.firstOrNull()?.thumbnailUrl)
+                                ?.takeIf { it.isNotBlank() }
+                            if (resolvedCover != null) {
+                                editPlaylistShelf { items ->
+                                    items.map { item ->
+                                        if (item.browseId == browseId && item.thumbnailUrl.isNullOrBlank()) {
+                                            item.copy(thumbnailUrl = resolvedCover)
+                                        } else {
+                                            item
+                                        }
+                                    }
+                                }
+                            }
                             description = page.description
                             if (page.songs.isEmpty()) {
                                 UiState.Error(text(R.string.no_tracks_here))

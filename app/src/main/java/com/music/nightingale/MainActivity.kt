@@ -1036,7 +1036,12 @@ private fun NightingaleApp(
     }
     val toggleLikeOf: (Song) -> Unit = { song ->
         if (song.localUri != null || !signedIn) {
-            OfflinePlaylists.toggleLike(song)
+            val liked = OfflinePlaylists.toggleLike(song)
+            if (song.localUri == null && com.music.nightingale.data.neri.NeteaseCookieStore.isLoggedIn) {
+                scope.launch(Dispatchers.IO) {
+                    com.music.nightingale.data.neri.DomesticMusicBackend.syncLikeToConnectedServices(song, liked)
+                }
+            }
         } else {
             viewModel.toggleLike(song.videoId)
         }

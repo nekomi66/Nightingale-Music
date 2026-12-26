@@ -20,12 +20,29 @@ import javax.net.ssl.X509TrustManager
  */
 object TvHttp {
 
+    private val blockedHostSuffixes = listOf(
+        "youtube.com",
+        "youtu.be",
+        "googlevideo.com",
+        "ytimg.com",
+        "ggpht.com",
+        "googleapis.com",
+    )
+
     val client: OkHttpClient by lazy {
         val builder = OkHttpClient.Builder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .writeTimeout(8, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val host = req.url().host().lowercase()
+                if (blockedHostSuffixes.any { host == it || host.endsWith(".$it") }) {
+                    throw java.io.IOException("Blocked external host on TV client: $host")
+                }
+                chain.proceed(req)
+            }
 
         if (Build.VERSION.SDK_INT in 16..21) {
             runCatching {

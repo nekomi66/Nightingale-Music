@@ -99,7 +99,4 @@ dependencies {
 
     // Coroutines for non-blocking 60 FPS UI
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
-
-    // Crash reporting on the full platform (Java SDK keeps API 19 support).
-    implementation("io.sentry:sentry:8.69.1")
 }

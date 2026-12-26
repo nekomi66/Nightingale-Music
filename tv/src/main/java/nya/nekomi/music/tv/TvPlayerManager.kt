@@ -44,6 +44,8 @@ class TvPlayerManager(private val context: Context) {
         private set
     var currentTrack: TvTrack? = null
         private set
+    var currentStreamLabel: String = ""
+        private set
     var lyrics: List<TvLyricLine> = emptyList()
         private set
     var repeatMode: TvRepeatMode = TvRepeatMode.LIST
@@ -77,11 +79,21 @@ class TvPlayerManager(private val context: Context) {
         playIndex(startIndex.coerceIn(tracks.indices))
     }
 
+    fun appendQueue(more: List<TvTrack>) {
+        if (more.isEmpty()) return
+        val existing = queue.mapTo(HashSet()) { it.id }
+        val unique = more.filter { it.id !in existing }
+        if (unique.isNotEmpty()) {
+            queue = queue + unique
+        }
+    }
+
     fun playIndex(index: Int) {
         if (queue.isEmpty()) return
         currentIndex = index.coerceIn(queue.indices)
         val track = queue[currentIndex]
         currentTrack = track
+        currentStreamLabel = ""
         lyrics = emptyList()
         isPrepared = false
         isBuffering = true
@@ -110,6 +122,7 @@ class TvPlayerManager(private val context: Context) {
                 if (queue.size > 1) next()
                 return@launch
             }
+            currentStreamLabel = stream.qualityLabel
             startMediaPlayer(track, stream, triedSources = setOf(stream.source))
         }
     }

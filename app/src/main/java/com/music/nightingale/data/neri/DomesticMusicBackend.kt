@@ -469,13 +469,15 @@ class DomesticMusicBackend(
                         com.music.nightingale.data.domestic.KugouConceptClient.getUserPlaylistTracks(gcid, 2000)
                             .map { with(com.music.nightingale.data.sources.KugouConceptSource.Companion) { it.toSong(kCfg) } }
                     }.orEmpty()
+                    val firstCover = songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+                    if (firstCover != null) rememberPlaylistCover(browseId, firstCover)
                     YtMusicRepository.SongPage(
                         songs = songs,
                         continuation = null,
                         header = InnertubeParser.BrowseHeader(
                             title = "酷狗歌单",
                             subtitle = "共 ${songs.size} 首",
-                            thumbnailUrl = songs.firstOrNull()?.thumbnailUrl,
+                            thumbnailUrl = firstCover,
                         ),
                     )
                 }
@@ -488,13 +490,15 @@ class DomesticMusicBackend(
                     val songs = result?.tracks.orEmpty()
                         .map { with(com.music.nightingale.data.sources.SodaMusicSource.Companion) { it.toSong(sodaCfg) } }
                     val error = result?.error?.takeIf { it.isNotBlank() && songs.isEmpty() }
+                    val firstCover = songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+                    if (firstCover != null) rememberPlaylistCover(browseId, firstCover)
                     YtMusicRepository.SongPage(
                         songs = songs,
                         continuation = null,
                         header = InnertubeParser.BrowseHeader(
                             title = result?.title?.takeIf { it.isNotBlank() } ?: "汽水歌单",
                             subtitle = error ?: "共 ${songs.size} 首",
-                            thumbnailUrl = songs.firstOrNull()?.thumbnailUrl,
+                            thumbnailUrl = firstCover,
                         ),
                         description = error,
                     )
@@ -505,13 +509,15 @@ class DomesticMusicBackend(
                     val songs = withTimeoutOrNull(30_000L) {
                         BiliClient.getFavFolderTracks(mediaId, 1000).map { it.toSong(bCfg) }
                     }.orEmpty()
+                    val firstCover = songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+                    if (firstCover != null) rememberPlaylistCover(browseId, firstCover)
                     YtMusicRepository.SongPage(
                         songs = songs,
                         continuation = null,
                         header = InnertubeParser.BrowseHeader(
                             title = "B站收藏夹",
                             subtitle = "共 ${songs.size} 个",
-                            thumbnailUrl = songs.firstOrNull()?.thumbnailUrl,
+                            thumbnailUrl = firstCover,
                         ),
                     )
                 }
@@ -910,46 +916,94 @@ class DomesticMusicBackend(
                 )
             }
             neteasePlaylists.forEach { pl ->
+                val bid = "$PREFIX_PLAYLIST:${pl.id}"
+                val cover = pl.coverUrl?.takeIf { it.isNotBlank() } ?: cachedPlaylistCover(bid)
                 add(
                     ShelfItem(
                         title = pl.name,
                         subtitle = "网易云 · ${pl.trackCount} 首",
-                        thumbnailUrl = pl.coverUrl,
+                        thumbnailUrl = cover,
                         videoId = null,
-                        browseId = "$PREFIX_PLAYLIST:${pl.id}",
+                        browseId = bid,
                     ),
                 )
             }
+            // Backfill missing covers for up to 6 Kugou/Soda playlists in parallel using their first track.
+            val backfilledCovers = coroutineScope {
+                val jobs = mutableListOf<kotlinx.coroutines.Deferred<Pair<String, String?>>>()
+                kugouPlaylists.filter { pl ->
+                    val id = pl.id.takeIf { it.isNotBlank() } ?: pl.globalCollectionId
+                    val bid = "$PREFIX_KUGOU_PLAYLIST:$id"
+                    pl.coverUrl.isNullOrBlank() && cachedPlaylistCover(bid).isNullOrBlank()
+                }.take(4).forEach { pl ->
+                    val id = pl.id.takeIf { it.isNotBlank() } ?: pl.globalCollectionId
+                    val bid = "$PREFIX_KUGOU_PLAYLIST:$id"
+                    jobs += async {
+                        val cover = withTimeoutOrNull(3_500L) {
+                            com.music.nightingale.data.domestic.KugouConceptClient.getUserPlaylistTracks(id, 3)
+                                .firstOrNull { !it.coverUrl.isNullOrBlank() }?.coverUrl
+                        }
+                        if (!cover.isNullOrBlank()) rememberPlaylistCover(bid, cover)
+                        bid to cover
+                    }
+                }
+                sodaPlaylists.filter { pl ->
+                    val bid = "$PREFIX_SODA_PLAYLIST:${pl.id}"
+                    pl.coverUrl.isNullOrBlank() && cachedPlaylistCover(bid).isNullOrBlank()
+                }.take(4).forEach { pl ->
+                    val bid = "$PREFIX_SODA_PLAYLIST:${pl.id}"
+                    jobs += async {
+                        val cover = withTimeoutOrNull(3_500L) {
+                            SodaMusicClient.getAllPlaylistTracks(pl.id, maxTracks = 3).tracks
+                                .firstOrNull { !it.coverUrl.isNullOrBlank() }?.coverUrl
+                        }
+                        if (!cover.isNullOrBlank()) rememberPlaylistCover(bid, cover)
+                        bid to cover
+                    }
+                }
+                jobs.map { it.await() }.toMap()
+            }
             kugouPlaylists.forEach { pl ->
+                val id = pl.id.takeIf { it.isNotBlank() } ?: pl.globalCollectionId
+                val bid = "$PREFIX_KUGOU_PLAYLIST:$id"
+                val cover = pl.coverUrl?.takeIf { it.isNotBlank() }
+                    ?: cachedPlaylistCover(bid)
+                    ?: backfilledCovers[bid]
                 add(
                     ShelfItem(
                         title = pl.name,
                         subtitle = "酷狗概念版 · ${pl.count} 首",
-                        thumbnailUrl = pl.coverUrl,
+                        thumbnailUrl = cover,
                         videoId = null,
-                        browseId = "$PREFIX_KUGOU_PLAYLIST:${pl.id.takeIf { it.isNotBlank() } ?: pl.globalCollectionId}",
+                        browseId = bid,
                     ),
                 )
             }
             sodaPlaylists.forEach { pl ->
+                val bid = "$PREFIX_SODA_PLAYLIST:${pl.id}"
+                val cover = pl.coverUrl?.takeIf { it.isNotBlank() }
+                    ?: cachedPlaylistCover(bid)
+                    ?: backfilledCovers[bid]
                 add(
                     ShelfItem(
                         title = pl.name,
                         subtitle = "汽水音乐 · ${pl.trackCount} 首",
-                        thumbnailUrl = pl.coverUrl,
+                        thumbnailUrl = cover,
                         videoId = null,
-                        browseId = "$PREFIX_SODA_PLAYLIST:${pl.id}",
+                        browseId = bid,
                     ),
                 )
             }
             biliFolders.forEach { folder ->
+                val bid = "$PREFIX_BILI_FAV:${folder.id}"
+                val cover = folder.coverUrl?.takeIf { it.isNotBlank() } ?: cachedPlaylistCover(bid)
                 add(
                     ShelfItem(
                         title = folder.title,
                         subtitle = "B站收藏夹 · ${folder.mediaCount} 个",
-                        thumbnailUrl = folder.coverUrl,
+                        thumbnailUrl = cover,
                         videoId = null,
-                        browseId = "$PREFIX_BILI_FAV:${folder.id}",
+                        browseId = bid,
                     ),
                 )
             }
@@ -1061,7 +1115,26 @@ class DomesticMusicBackend(
         isVideo = false,
     )
 
+    private val coverPrefs by lazy {
+        appContext.getSharedPreferences("domestic_playlist_covers", Context.MODE_PRIVATE)
+    }
+
+    private fun cachedPlaylistCover(browseId: String): String? =
+        playlistCoverCache[browseId]
+            ?: coverPrefs.getString(browseId, null)?.takeIf { it.isNotBlank() }?.also {
+                playlistCoverCache[browseId] = it
+            }
+
+    private fun rememberPlaylistCover(browseId: String, coverUrl: String) {
+        val clean = coverUrl.trim()
+        if (clean.isBlank()) return
+        playlistCoverCache[browseId] = clean
+        coverPrefs.edit().putString(browseId, clean).apply()
+    }
+
     companion object {
+        private val playlistCoverCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
         const val PREFIX_PLAYLIST = "cn_pl"
         const val PREFIX_KUGOU_PLAYLIST = "kugou_pl"
         const val PREFIX_SODA_PLAYLIST = "soda_pl"
@@ -1070,5 +1143,22 @@ class DomesticMusicBackend(
         const val PREFIX_MOOD = "cn_mood"
         const val PREFIX_ARTIST = "cn_artist"
         const val PREFIX_ARTIST_NAME = "cn_artist_name"
+
+        /**
+         * Uploads a favorite (heart/like) toggle to connected third-party music services.
+         * Currently syncs directly to the logged-in NetEase Cloud Music account (resolving
+         * by direct NetEase track ID or title+artist match for cross-platform songs).
+         */
+        suspend fun syncLikeToConnectedServices(song: Song, like: Boolean): Boolean {
+            if (!NeteaseCookieStore.isLoggedIn) return false
+            val directId = song.videoId.substringAfterLast(':').toLongOrNull()
+                ?.takeIf { it > 0L && (song.videoId.contains("netease", ignoreCase = true) || song.videoId.all(Char::isDigit)) }
+            val neteaseId = directId ?: runCatching {
+                val query = "${song.title} ${song.artist}".trim()
+                if (query.isBlank()) null
+                else NeteaseClient.searchSongs(query, limit = 1).firstOrNull()?.id
+            }.getOrNull() ?: return false
+            return NeteaseClient.likeSong(neteaseId, like)
+        }
     }
 }

@@ -5,7 +5,7 @@ import androidx.multidex.MultiDexApplication
 class TvApp : MultiDexApplication() {
     override fun onCreate() {
         super.onCreate()
-        TvDiagnosticReporting.init(this)
-        TvSessionStore.init(this)
+        runCatching { TvSessionStore.init(this) }
+        runCatching { TvDiagnosticReporting.init(this) }
     }
 }

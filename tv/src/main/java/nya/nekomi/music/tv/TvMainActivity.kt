@@ -40,6 +40,7 @@ class TvMainActivity : AppCompatActivity(), TvPlaybackListener {
 
     private enum class TvSection(val title: String, val iconGlyph: String) {
         HOME("首页推荐", "♪"),
+        EXPLORE("探索发现", "✦"),
         CHARTS("热歌榜单", "★"),
         SEARCH("全网搜索", "⌕"),
         LIBRARY("我的歌单", "♫"),
@@ -71,6 +72,7 @@ class TvMainActivity : AppCompatActivity(), TvPlaybackListener {
     private lateinit var npCover: ImageView
     private lateinit var npTitle: TextView
     private lateinit var npArtist: TextView
+    private lateinit var npQualityBadge: TextView
     private lateinit var npProgress: ProgressBar
     private lateinit var npTimeLeft: TextView
     private lateinit var npTimeRight: TextView
@@ -84,9 +86,12 @@ class TvMainActivity : AppCompatActivity(), TvPlaybackListener {
     // QR login polling job
     private var qrPollJob: Job? = null
 
-    // Cached home data so switching tabs is instantaneous
+    // Cached home & explore data so switching tabs is instantaneous
     private var cachedRecPlaylists: List<TvPlaylist> = emptyList()
     private var cachedHotTracks: List<TvTrack> = emptyList()
+    private val cachedExploreTracks = mutableListOf<TvTrack>()
+    private var explorePage: Int = 1
+    private var exploreLoadingMore: Boolean = false
     private var selectedChartIdx: Int = 0
     private var lastSearchQuery: String = ""
     private var lastSearchResults: List<TvTrack> = emptyList()
@@ -269,6 +274,7 @@ class TvMainActivity : AppCompatActivity(), TvPlaybackListener {
         contentContainer.removeAllViews()
         when (section) {
             TvSection.HOME -> showHomeSection()
+            TvSection.EXPLORE -> showExploreSection()
             TvSection.CHARTS -> showChartsSection()
             TvSection.SEARCH -> showSearchSection()
             TvSection.LIBRARY -> showLibrarySection()
@@ -277,52 +283,153 @@ class TvMainActivity : AppCompatActivity(), TvPlaybackListener {
         }
     }
 
-    // ---- 1. Home Section ----
+    // ---- 1. Home Section (100% Lazy RecyclerView) ----
 
     private fun showHomeSection() {
-        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        col.addView(makePageHeader("首页推荐", "网易云 · 酷狗 · Bilibili 多源高解析直连"))
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(makePageHeader("首页推荐", "网易云 · 酷狗 · Bilibili 多源高解析直连（无 YouTube 残留 · 懒加载）"))
 
-        val shelfLabel = makeSectionLabel("精选推荐歌单")
-        col.addView(shelfLabel)
-
+        root.addView(makeSectionLabel("精选推荐歌单"))
         val playlistRv = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@TvMainActivity, LinearLayoutManager.HORIZONTAL, false)
             clipToPadding = false
-            setPadding(dp(4), dp(6), dp(24), dp(14))
+            setHasFixedSize(true)
+            setItemViewCacheSize(6)
+            setPadding(dp(4), dp(6), dp(24), dp(12))
         }
         val playlistAdapter = TvPlaylistCardAdapter { playlist -> openPlaylistDetail(playlist) }
         playlistRv.adapter = playlistAdapter
-        col.addView(playlistRv, LinearLayout.LayoutParams(MATCH, dp(218)))
+        root.addView(playlistRv, LinearLayout.LayoutParams(MATCH, dp(212)))
 
-        val tracksLabel = makeSectionLabel("热歌速递")
-        col.addView(tracksLabel)
+        root.addView(makeSectionLabel("热歌速递"))
+        val status = makeText("正在懒加载精选曲库…", 14f, Color.argb(170, 220, 224, 235))
+        root.addView(status)
 
-        val tracksContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        col.addView(tracksContainer, LinearLayout.LayoutParams(MATCH, WRAP))
+        val tracksRv = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@TvMainActivity)
+            setItemViewCacheSize(8)
+        }
+        val trackAdapter = TvTrackListAdapter { tracks, idx ->
+            player.playQueue(tracks, idx)
+            openNowPlaying()
+        }
+        tracksRv.adapter = trackAdapter
+        root.addView(tracksRv, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        contentContainer.addView(root, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        val status = makeText("正在加载精选曲库…", 14f, Color.argb(170, 220, 224, 235))
-        tracksContainer.addView(status)
-
-        scroll.addView(col, ViewGroup.LayoutParams(MATCH, WRAP))
-        contentContainer.addView(scroll, FrameLayout.LayoutParams(MATCH, MATCH))
+        if (cachedRecPlaylists.isNotEmpty()) {
+            playlistAdapter.submit(cachedRecPlaylists)
+        }
+        if (cachedHotTracks.isNotEmpty()) {
+            status.visibility = View.GONE
+            trackAdapter.submit(cachedHotTracks)
+        }
 
         uiScope.launch {
             if (cachedRecPlaylists.isEmpty()) {
                 cachedRecPlaylists = TvDomesticBackend.fetchRecommendedPlaylists()
+                if (currentSection == TvSection.HOME && activePlaylistTitle == null) {
+                    playlistAdapter.submit(cachedRecPlaylists)
+                }
             }
             if (cachedHotTracks.isEmpty()) {
                 cachedHotTracks = TvDomesticBackend.fetchPlaylistTracks("3778678")
             }
             if (currentSection != TvSection.HOME || activePlaylistTitle != null) return@launch
-            playlistAdapter.submit(cachedRecPlaylists)
-            tracksContainer.removeAllViews()
             if (cachedHotTracks.isEmpty()) {
-                tracksContainer.addView(makeText("暂未拉取到曲库，请检查网络连接", 14f, Color.LTGRAY))
+                status.visibility = View.VISIBLE
+                status.text = "暂未拉取到曲库，请检查网络连接"
             } else {
-                populateTrackRows(tracksContainer, cachedHotTracks.take(20))
+                status.visibility = View.GONE
+                trackAdapter.submit(cachedHotTracks)
             }
+        }
+    }
+
+    // ---- 1.5 Explore Section (Infinite Lazy-Loaded Multi-Source Feed) ----
+
+    private fun showExploreSection() {
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(12))
+        }
+        val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titleCol.addView(makeText("探索发现", 26f, Color.WHITE, bold = true))
+        titleCol.addView(
+            makeText("多源智能推荐流 · 滚动到底自动无限懒加载下一批", 13f, Color.argb(170, 215, 220, 232))
+                .apply { setPadding(0, dp(4), 0, 0) },
+        )
+        headerRow.addView(titleCol, LinearLayout.LayoutParams(0, WRAP, 1f))
+
+        val statusLabel = makeText("", 13f, Color.argb(175, 220, 224, 235))
+        val rv = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@TvMainActivity)
+            setItemViewCacheSize(10)
+        }
+        val adapter = TvTrackListAdapter { tracks, idx ->
+            player.playQueue(tracks, idx)
+            openNowPlaying()
+        }
+        rv.adapter = adapter
+
+        fun loadNextExplorePage(reset: Boolean) {
+            if (exploreLoadingMore) return
+            exploreLoadingMore = true
+            if (reset) {
+                cachedExploreTracks.clear()
+                explorePage = 1
+                adapter.submit(emptyList())
+            }
+            statusLabel.visibility = View.VISIBLE
+            statusLabel.text = if (cachedExploreTracks.isEmpty()) "正在加载探索推荐流…" else "正在懒加载更多推荐…"
+            uiScope.launch {
+                try {
+                    val seen = cachedExploreTracks.mapTo(HashSet()) { it.id }
+                    val more = TvDomesticBackend.fetchExploreBatch(explorePage, seen)
+                    explorePage++
+                    if (currentSection != TvSection.EXPLORE) return@launch
+                    if (more.isNotEmpty()) {
+                        cachedExploreTracks.addAll(more)
+                        adapter.submit(cachedExploreTracks.toList())
+                        if (player.queue.isNotEmpty() && player.currentTrack != null &&
+                            cachedExploreTracks.any { it.id == player.currentTrack?.id }
+                        ) {
+                            player.appendQueue(more)
+                        }
+                        statusLabel.text = "已加载 ${cachedExploreTracks.size} 首推荐 · 继续向下自动追加"
+                    } else if (cachedExploreTracks.isEmpty()) {
+                        statusLabel.text = "暂未获取到推荐流，请按右侧刷新重试"
+                    }
+                } finally {
+                    exploreLoadingMore = false
+                }
+            }
+        }
+
+        val refreshBtn = makePillButton("换一批", accent = true) { loadNextExplorePage(reset = true) }
+        headerRow.addView(refreshBtn)
+        root.addView(headerRow)
+        root.addView(statusLabel.apply { setPadding(dp(4), 0, 0, dp(8)) })
+
+        rv.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                val lm = recyclerView.layoutManager as? LinearLayoutManager ?: return
+                val lastVisible = lm.findLastVisibleItemPosition()
+                if (!exploreLoadingMore && cachedExploreTracks.isNotEmpty() && lastVisible >= cachedExploreTracks.size - 5) {
+                    loadNextExplorePage(reset = false)
+                }
+            }
+        })
+        root.addView(rv, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        contentContainer.addView(root, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        if (cachedExploreTracks.isNotEmpty()) {
+            adapter.submit(cachedExploreTracks.toList())
+            statusLabel.text = "已加载 ${cachedExploreTracks.size} 首推荐 · 继续向下自动追加"
+        } else {
+            loadNextExplorePage(reset = false)
         }
     }
 
@@ -502,28 +609,29 @@ class TvMainActivity : AppCompatActivity(), TvPlaybackListener {
         contentContainer.addView(root, FrameLayout.LayoutParams(MATCH, MATCH))
     }
 
-    // ---- 4. Library / My Playlists Section ----
+    // ---- 4. Library / My Playlists Section (100% Lazy RecyclerView) ----
 
     private fun showLibrarySection() {
-        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        col.addView(
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(
             makePageHeader(
                 "我的歌单与收藏",
-                if (TvSessionStore.isLoggedIn) "已登录网易云：${TvSessionStore.neteaseNickname}" else "本地红心收藏 · 扫码登录后自动同步云端歌单",
+                if (TvSessionStore.isLoggedIn) "已登录网易云：${TvSessionStore.neteaseNickname} · 喜欢歌曲自动同步云端" else "本地红心收藏 · 扫码登录后自动同步云端歌单与喜欢",
             ),
         )
 
         if (TvSessionStore.isLoggedIn) {
-            col.addView(makeSectionLabel("我的网易云歌单"))
+            root.addView(makeSectionLabel("我的网易云歌单"))
             val rv = RecyclerView(this).apply {
                 layoutManager = LinearLayoutManager(this@TvMainActivity, LinearLayoutManager.HORIZONTAL, false)
                 clipToPadding = false
-                setPadding(dp(4), dp(6), dp(24), dp(14))
+                setHasFixedSize(true)
+                setItemViewCacheSize(6)
+                setPadding(dp(4), dp(6), dp(24), dp(12))
             }
             val plAdapter = TvPlaylistCardAdapter { openPlaylistDetail(it) }
             rv.adapter = plAdapter
-            col.addView(rv, LinearLayout.LayoutParams(MATCH, dp(218)))
+            root.addView(rv, LinearLayout.LayoutParams(MATCH, dp(212)))
             uiScope.launch {
                 val mine = TvDomesticBackend.fetchUserPlaylists()
                 if (currentSection == TvSection.LIBRARY && activePlaylistTitle == null) {
@@ -533,17 +641,24 @@ class TvMainActivity : AppCompatActivity(), TvPlaybackListener {
         }
 
         val favs = TvSessionStore.getFavorites()
-        col.addView(makeSectionLabel("本地喜欢（${favs.size} 首）"))
-        val favContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(makeSectionLabel("本地喜欢（${favs.size} 首）"))
         if (favs.isEmpty()) {
-            favContainer.addView(makeText("暂无红心收藏歌曲，在播放页点击“喜欢”即可添加", 14f, Color.argb(170, 210, 214, 224)))
+            root.addView(makeText("暂无红心收藏歌曲，在播放页点击“喜欢”即可添加", 14f, Color.argb(170, 210, 214, 224)))
         } else {
-            populateTrackRows(favContainer, favs)
+            val favRv = RecyclerView(this).apply {
+                layoutManager = LinearLayoutManager(this@TvMainActivity)
+                setItemViewCacheSize(8)
+            }
+            val favAdapter = TvTrackListAdapter { tracks, idx ->
+                player.playQueue(tracks, idx)
+                openNowPlaying()
+            }
+            favRv.adapter = favAdapter
+            favAdapter.submit(favs)
+            root.addView(favRv, LinearLayout.LayoutParams(MATCH, 0, 1f))
         }
-        col.addView(favContainer, LinearLayout.LayoutParams(MATCH, WRAP))
 
-        scroll.addView(col, ViewGroup.LayoutParams(MATCH, WRAP))
-        contentContainer.addView(scroll, FrameLayout.LayoutParams(MATCH, MATCH))
+        contentContainer.addView(root, FrameLayout.LayoutParams(MATCH, MATCH))
     }
 
     // ---- 5. QR Scan Login Section ----
@@ -663,20 +778,44 @@ class TvMainActivity : AppCompatActivity(), TvPlaybackListener {
         card.addView(
             makeText(
                 "• 运行环境：Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})，原生最低兼容 Android 4.4 KitKat (API 19)\n" +
-                    "• 极速架构：纯原生 Android View + RecyclerView + 硬件加速流光引擎，512MB 内存老电视盒子亦可保持 60 FPS 丝滑遥控\n" +
-                    "• 内置曲库：网易云音乐、酷狗音乐与 Bilibili 多源解析，支持手机扫码同步歌单与全屏大字同步翻译歌词\n" +
-                    "• 开源致谢：基于 Nightingale、NeriPlayer、BoomingMusic、MonsterMusic、KuGouMusicApi 等优秀开源项目二次开发\n" +
+                    "• 极速架构：纯原生 Android View + 全页面 RecyclerView 懒加载 + 硬件加速流光引擎，低内存老电视盒子亦可保持 60 FPS 丝滑遥控\n" +
+                    "• 完整曲库：网易云音乐、酷狗音乐与 Bilibili 多源解析（彻底移除 YouTube 残留），支持手机扫码同步歌单、红心云同步、探索无限推荐流与全屏同步翻译歌词\n" +
+                    "• 加速更新：内置 Cloudflare 边缘加速直链（https://music.7319520.xyz/dl/tv）与 GitHub 备选\n" +
                     "• 代码仓库：https://github.com/nekomi66/Nightingale-Music",
                 14f,
                 Color.argb(215, 226, 230, 240),
             ).apply { setLineSpacing(dp(6).toFloat(), 1f) },
         )
+        val updateStatus = makeText("", 13f, Color.argb(200, 140, 220, 255)).apply {
+            setPadding(0, dp(12), 0, dp(8))
+            visibility = View.GONE
+        }
+        card.addView(updateStatus)
+        val checkBtn = makePillButton("检查更新（Cloudflare 加速）", accent = true) {
+            updateStatus.visibility = View.VISIBLE
+            updateStatus.text = "正在检查最新版本…"
+            uiScope.launch {
+                val res = TvDomesticBackend.checkLatestTvRelease()
+                if (currentSection != TvSection.ABOUT) return@launch
+                if (res == null) {
+                    updateStatus.text = "检查更新失败，请检查网络连接"
+                } else {
+                    val (latest, dlUrl) = res
+                    updateStatus.text = if (latest == BuildConfig.VERSION_NAME) {
+                        "当前已是最新版本 v$latest"
+                    } else {
+                        "发现新版本 v$latest！加速直链：$dlUrl"
+                    }
+                }
+            }
+        }
+        card.addView(checkBtn, LinearLayout.LayoutParams(WRAP, WRAP).apply { topMargin = dp(6) })
         col.addView(card, LinearLayout.LayoutParams(MATCH, WRAP))
         scroll.addView(col, ViewGroup.LayoutParams(MATCH, WRAP))
         contentContainer.addView(scroll, FrameLayout.LayoutParams(MATCH, MATCH))
     }
 
-    // ---- Fullscreen Apple TV Style Now-Playing Overlay ----
+    // ---- Fullscreen Now-Playing Overlay ----
 
     private fun buildNowPlayingOverlay(): FrameLayout {
         val overlay = FrameLayout(this).apply {
@@ -707,8 +846,14 @@ class TvMainActivity : AppCompatActivity(), TvPlaybackListener {
         npArtist = makeText("—", 15f, Color.argb(180, 220, 225, 235), singleLine = true).apply {
             gravity = Gravity.CENTER
         }
+        npQualityBadge = makeText("", 11f, Color.rgb(255, 130, 148), bold = true, singleLine = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, 0)
+            visibility = View.GONE
+        }
         left.addView(npTitle, LinearLayout.LayoutParams(MATCH, WRAP))
         left.addView(npArtist, LinearLayout.LayoutParams(MATCH, WRAP))
+        left.addView(npQualityBadge, LinearLayout.LayoutParams(MATCH, WRAP))
 
         npProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 1000
@@ -747,7 +892,20 @@ class TvMainActivity : AppCompatActivity(), TvPlaybackListener {
             player.currentTrack?.let { t ->
                 val liked = TvSessionStore.toggleFavorite(t)
                 updateLikeButton(liked)
-                toast(if (liked) "已加入本地喜欢" else "已取消喜欢")
+                if (TvSessionStore.isLoggedIn) {
+                    uiScope.launch {
+                        val synced = TvDomesticBackend.syncNeteaseFavorite(t, liked)
+                        toast(
+                            if (synced) {
+                                if (liked) "已喜欢并同步至网易云" else "已取消喜欢并同步至网易云"
+                            } else {
+                                if (liked) "已加入本地喜欢" else "已取消喜欢"
+                            },
+                        )
+                    }
+                } else {
+                    toast(if (liked) "已加入本地喜欢" else "已取消喜欢")
+                }
             }
         }
         npRepeatBtn = makePillButton(player.repeatMode.label, accent = false) {
@@ -762,7 +920,7 @@ class TvMainActivity : AppCompatActivity(), TvPlaybackListener {
 
         row.addView(left, LinearLayout.LayoutParams(0, MATCH, 0.45f))
 
-        // Right: Big Apple TV Style Synced Lyrics Column
+        // Right: Big Synced Lyrics Column
         npLyricsList = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@TvMainActivity)
             isFocusable = false
@@ -800,6 +958,7 @@ class TvMainActivity : AppCompatActivity(), TvPlaybackListener {
         miniArtist.text = track.artist
         npTitle.text = track.title
         npArtist.text = if (track.album.isNotBlank()) "${track.artist} · ${track.album}" else track.artist
+        npQualityBadge.visibility = View.GONE
         npTimeLeft.text = "0:00"
         npTimeRight.text = formatClock(track.durationMs)
         npProgress.progress = 0
@@ -816,6 +975,11 @@ class TvMainActivity : AppCompatActivity(), TvPlaybackListener {
             isBuffering -> "⏳ 缓冲中"
             isPlaying -> "⏸ 暂停"
             else -> "▶ 播放"
+        }
+        val label = player.currentStreamLabel
+        if (label.isNotBlank()) {
+            npQualityBadge.text = label
+            npQualityBadge.visibility = View.VISIBLE
         }
     }
 
