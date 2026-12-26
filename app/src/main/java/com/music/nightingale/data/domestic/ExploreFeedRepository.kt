@@ -124,7 +124,7 @@ object ExploreFeedRepository {
         val safePage = page.coerceAtLeast(1)
         when (source) {
             ExploreFeedSource.MIXED -> coroutineScope {
-                val perSource = (pageSize / 3).coerceAtLeast(8)
+                val perSource = ((pageSize + 2) / 3).coerceAtLeast(10)
                 val sodaDeferred = async {
                     withTimeoutOrNull(8_000L) { fetchSoda(safePage, perSource) }.orEmpty()
                 }
@@ -262,7 +262,8 @@ object ExploreFeedRepository {
         var page = startPage.coerceAtLeast(1)
         val collected = ArrayList<ExploreFeedItem>(pageSize)
         val localSeen = HashSet<String>(seenKeys)
-        repeat(2) { attempt ->
+        val minTarget = (pageSize / 2).coerceIn(8, 15)
+        repeat(3) { attempt ->
             val batch = fetchBatch(
                 source = source,
                 page = page,
@@ -274,22 +275,26 @@ object ExploreFeedRepository {
                 localSeen += dedupKey(item.song.title, item.song.artist)
                 collected += item
             }
-            if (collected.size >= 6) return collected.take(pageSize) to page
+            if (collected.size >= minTarget) return collected.take(pageSize) to page
             // If there were no seenKeys to filter out and the first request still returned empty,
-            // the upstream is unreachable/offline — fail fast instead of burning extra timeouts.
-            if (attempt == 0 && batch.isEmpty() && localSeen.isEmpty()) {
+            // try one more page before giving up in case a single sub-feed/rank was empty.
+            if (attempt >= 1 && collected.isEmpty() && localSeen.isEmpty()) {
                 return emptyList<ExploreFeedItem>() to page
             }
         }
         if (collected.isNotEmpty()) return collected.take(pageSize) to page
         // If all pages were exhausted against seenKeys, fetch a fresh shuffled batch without old filter.
-        val fallback = fetchBatch(
-            source = source,
-            page = page,
-            seenKeys = emptySet(),
-            pageSize = pageSize,
-        ).shuffled()
-        return fallback to (page + 1)
+        repeat(2) {
+            val fallback = fetchBatch(
+                source = source,
+                page = page,
+                seenKeys = emptySet(),
+                pageSize = pageSize,
+            ).shuffled()
+            page++
+            if (fallback.isNotEmpty()) return fallback to page
+        }
+        return emptyList<ExploreFeedItem>() to page
     }
 }
 

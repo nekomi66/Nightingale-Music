@@ -3521,12 +3521,21 @@ class PlaybackService : MediaLibraryService() {
         crossfade?.cancelAutoMixVisual()
         val window = boundedContextWindow
         if (window != null && !ListenTogether.state.value.inParty) {
-            val target = !(boundedEditState.desiredShuffle ?: window.isShuffleEnabled)
+            val currentShuffle = boundedEditState.desiredShuffle ?: QueueShuffle.enabled.value
+            val target = !currentShuffle
             boundedEditState = BoundedQueueEdits.requestShuffle(
                 boundedEditState,
                 desiredShuffle = target,
             )
-            if (crossfade?.isTransitioning() != true) applyDeferredBoundedQueueEdit()
+            // Reflect the new shuffle state immediately so the UI & media controllers
+            // never appear unresponsive when a crossfade transition defers the queue edit.
+            QueueShuffle.setEnabled(target)
+            AppSettings.setShuffleEnabled(target)
+            if (crossfade?.isTransitioning() != true) {
+                applyDeferredBoundedQueueEdit()
+            } else {
+                refreshCustomLayouts()
+            }
             return
         }
         // A party's queue is the server's, not the album last played here.
@@ -3577,7 +3586,12 @@ class PlaybackService : MediaLibraryService() {
         if (from < 0) return
         val existing = (from until exoPlayer.mediaItemCount).map(exoPlayer::getMediaItemAt)
         val users = existing.filter { it.queueTier == QueueTier.USER_QUEUE }
-        val autoplay = existing.filter { it.queueTier == QueueTier.AUTOPLAY }
+        val rawAutoplay = existing.filter { it.queueTier == QueueTier.AUTOPLAY }
+        val autoplay = if (window.isShuffleEnabled && rawAutoplay.size > 1) {
+            QueueShuffle.avoidIdentityShuffleMediaItems(rawAutoplay, rawAutoplay.shuffled())
+        } else {
+            rawAutoplay
+        }
         val existingContext = existing.filter { it.queueTier == QueueTier.CONTEXT }
             .associateBy { QueueWindowEntry(it.canonicalIndex ?: -1, it.contextCycleId ?: window.cycleId) }
         val context = BoundedQueuePlanner.physicalUpcoming(
@@ -3648,6 +3662,7 @@ class PlaybackService : MediaLibraryService() {
         val selectedIndex = registered.songs.indexOfFirst { it.contextEntryKey() == selectedKey }
             .takeIf { it >= 0 } ?: 0
         val shuffle = request.shuffle
+        QueueShuffle.setEnabled(shuffle)
         // A fresh seed per start: the default one is fixed, which gave the
         // same album the same "shuffled" order every time it was played.
         val window = QueueWindow(registered.songs.size, shuffleSeed = Random.nextLong())

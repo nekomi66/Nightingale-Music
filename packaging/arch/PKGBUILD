@@ -1,6 +1,6 @@
 # Maintainer: Nekomi <https://github.com/nekomi66/Nightingale-Music>
 pkgname=nightingale-music
-pkgver=1.48
+pkgver=1.49
 pkgrel=1
 pkgdesc="Nightingale Music (夜莺音乐) — Open-source multi-source lossless music player"
 arch=('x86_64')

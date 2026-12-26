@@ -264,8 +264,13 @@ object QueueShuffle {
         } else {
             contextIndices
         }
+        val shuffledAutoplay = if (autoplayIndices.size > 1) {
+            avoidIdentityShuffle(autoplayIndices, autoplayIndices.shuffled())
+        } else {
+            autoplayIndices
+        }
 
-        val order = userQueueIndices + shuffledContext + autoplayIndices
+        val order = userQueueIndices + shuffledContext + shuffledAutoplay
         val ok = reorder(player, from, order.toIntArray())
         if (ok) {
             _enabled.value = true

@@ -98,12 +98,12 @@ fun ExploreFeedScreen(
     var loadingInitial by remember { mutableStateOf(false) }
     var refreshingBatch by remember { mutableStateOf(false) }
     var loadingMore by remember { mutableStateOf(false) }
+    var pendingAdvanceAfterLoad by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var sourceSheetOpen by remember { mutableStateOf(false) }
     var loadJob by remember { mutableStateOf<Job?>(null) }
     var prefetchJob by remember { mutableStateOf<Job?>(null) }
     var loadGeneration by remember { mutableStateOf(0) }
-    var autoRefreshedBatchId by remember { mutableStateOf(-1) }
 
     BackHandler(enabled = sourceSheetOpen) {
         sourceSheetOpen = false
@@ -113,6 +113,7 @@ fun ExploreFeedScreen(
         loadJob?.cancel()
         prefetchJob?.cancel()
         loadingMore = false
+        pendingAdvanceAfterLoad = false
         val gen = ++loadGeneration
         loadJob = scope.launch {
             if (isExplicitRefresh) {
@@ -170,6 +171,103 @@ fun ExploreFeedScreen(
         }
     }
 
+    /**
+     * Continuously appends the next page of recommendations onto the active feed and Media3 queue.
+     * Never cancels an already in-flight append request when the user swipes repeatedly at the tail;
+     * instead marks [pendingAdvanceAfterLoad] so playback advances seamlessly as soon as tracks land.
+     */
+    fun appendMoreTracks(targetSource: ExploreFeedSource, advanceAfterLoad: Boolean) {
+        if (advanceAfterLoad) pendingAdvanceAfterLoad = true
+        if (loadingMore || refreshingBatch || loadingInitial) return
+        val cur = ExploreFeedSession.state.value
+        if (cur.source != targetSource || cur.items.isEmpty()) {
+            loadFreshBatch(targetSource, isExplicitRefresh = true)
+            return
+        }
+        val expectedBatchId = cur.batchId
+        val gen = loadGeneration
+        loadingMore = true
+        errorMessage = null
+        prefetchJob = scope.launch {
+            try {
+                val snap = ExploreFeedSession.state.value
+                val seen = HashSet<String>(snap.seenKeys).apply {
+                    snap.items.forEach { add(ExploreFeedRepository.dedupKey(it.song.title, it.song.artist)) }
+                }
+                val (more, nextPageAfter) = runCatching {
+                    ExploreFeedRepository.fetchFreshBatch(
+                        source = targetSource,
+                        startPage = snap.nextPage.coerceAtLeast(2),
+                        seenKeys = seen,
+                        pageSize = ExploreFeedSession.AUTO_REFRESH_AT_TRACK,
+                    )
+                }.getOrDefault(emptyList<com.music.nightingale.data.domestic.ExploreFeedItem>() to (snap.nextPage + 1))
+
+                if (!isActive || gen != loadGeneration) return@launch
+                if (ExploreFeedSource.fromKey(AppSettings.exploreFeedSource.value) != targetSource) return@launch
+
+                if (more.isNotEmpty()) {
+                    var appendedSongs: List<Song> = emptyList()
+                    var updatedAllSongs: List<Song> = emptyList()
+                    var targetNextIndex = -1
+                    var replacedWholeBatch = false
+                    ExploreFeedSession.update { prev ->
+                        if (prev.source != targetSource || prev.batchId != expectedBatchId) {
+                            prev
+                        } else {
+                            val existingIds = prev.items.mapTo(HashSet()) { it.song.videoId }
+                            val uniqueMore = more.filter { it.song.videoId !in existingIds }
+                            if (uniqueMore.isNotEmpty()) {
+                                val nextItems = prev.items + uniqueMore
+                                appendedSongs = uniqueMore.map { it.song }
+                                updatedAllSongs = nextItems.map { it.song }
+                                targetNextIndex = (prev.activeIndex + 1).coerceIn(0, nextItems.lastIndex)
+                                prev.copy(
+                                    items = nextItems,
+                                    nextPage = nextPageAfter,
+                                    seenKeys = prev.seenKeys + uniqueMore.map {
+                                        ExploreFeedRepository.dedupKey(it.song.title, it.song.artist)
+                                    },
+                                )
+                            } else {
+                                // Upstream cycled back to previously seen IDs: start a fresh shuffled batch cleanly.
+                                replacedWholeBatch = true
+                                val fresh = more.shuffled()
+                                updatedAllSongs = fresh.map { it.song }
+                                targetNextIndex = 0
+                                prev.copy(
+                                    items = fresh,
+                                    activeIndex = 0,
+                                    nextPage = nextPageAfter,
+                                    batchId = prev.batchId + 1,
+                                )
+                            }
+                        }
+                    }
+                    if (replacedWholeBatch && updatedAllSongs.isNotEmpty()) {
+                        pendingAdvanceAfterLoad = false
+                        onPlayFeedAt(updatedAllSongs, 0)
+                    } else if (appendedSongs.isNotEmpty()) {
+                        if (pendingAdvanceAfterLoad && targetNextIndex in updatedAllSongs.indices) {
+                            pendingAdvanceAfterLoad = false
+                            ExploreFeedSession.setActiveIndex(targetNextIndex)
+                            onPlayFeedAt(updatedAllSongs, targetNextIndex)
+                        } else {
+                            onAppendToFeedQueue(appendedSongs)
+                        }
+                    }
+                } else {
+                    pendingAdvanceAfterLoad = false
+                    errorMessage = "加载更多推荐失败，请稍后重试或切换推荐源"
+                }
+            } finally {
+                if (gen == loadGeneration) {
+                    loadingMore = false
+                }
+            }
+        }
+    }
+
     // Load when Explore has not loaded yet OR the user switched to a different source.
     // Returning to Explore while another song from Home/Search/Library is playing cleanly
     // switches playback to the current Explore track so UI, audio, and lyrics stay in sync.
@@ -205,73 +303,18 @@ fun ExploreFeedScreen(
         }
     }
 
-    // Auto-refresh a brand-new recommendation feed when the listener reaches the 25th track.
-    LaunchedEffect(session.activeIndex, session.batchId, feedSource) {
-        if (
-            session.source == feedSource &&
-            session.items.size >= ExploreFeedSession.AUTO_REFRESH_AT_TRACK &&
-            session.activeIndex >= ExploreFeedSession.AUTO_REFRESH_AT_TRACK - 1 &&
-            autoRefreshedBatchId != session.batchId &&
-            !refreshingBatch &&
-            !loadingInitial
-        ) {
-            autoRefreshedBatchId = session.batchId
-            loadFreshBatch(feedSource, isExplicitRefresh = true)
-        }
-    }
-
-    // Prefetch next page automatically when approaching the tail before track 25,
-    // and append newly fetched tracks to the active Media3 queue so playback never stops short.
-    LaunchedEffect(session.activeIndex, session.items.size, feedSource) {
+    // Proactively prefetch and append the next batch whenever the listener is within 5 tracks
+    // of the end of the current feed — regardless of whether 25+ tracks have already been loaded.
+    LaunchedEffect(session.activeIndex, session.items.size, session.batchId, feedSource) {
         if (
             session.source == feedSource &&
             session.items.isNotEmpty() &&
-            session.items.size < ExploreFeedSession.AUTO_REFRESH_AT_TRACK &&
             !loadingMore &&
             !refreshingBatch &&
-            session.activeIndex >= session.items.size - 4
+            !loadingInitial &&
+            session.activeIndex >= (session.items.size - 5).coerceAtLeast(0)
         ) {
-            val expectedBatchId = session.batchId
-            loadingMore = true
-            prefetchJob?.cancel()
-            prefetchJob = scope.launch {
-                try {
-                    val cur = ExploreFeedSession.state.value
-                    val seen = HashSet<String>(cur.seenKeys).apply {
-                        cur.items.forEach { add(ExploreFeedRepository.dedupKey(it.song.title, it.song.artist)) }
-                    }
-                    val remaining = (ExploreFeedSession.AUTO_REFRESH_AT_TRACK - cur.items.size).coerceAtLeast(10)
-                    val (more, nextPageAfter) = runCatching {
-                        ExploreFeedRepository.fetchFreshBatch(
-                            source = feedSource,
-                            startPage = cur.nextPage,
-                            seenKeys = seen,
-                            pageSize = remaining,
-                        )
-                    }.getOrDefault(emptyList<com.music.nightingale.data.domestic.ExploreFeedItem>() to (cur.nextPage + 1))
-                    if (isActive && more.isNotEmpty()) {
-                        var appendedSongs: List<Song> = emptyList()
-                        ExploreFeedSession.update { prev ->
-                            if (prev.source != feedSource || prev.batchId != expectedBatchId) {
-                                prev
-                            } else {
-                                val existingIds = prev.items.mapTo(HashSet()) { it.song.videoId }
-                                val uniqueMore = more.filter { it.song.videoId !in existingIds }
-                                appendedSongs = uniqueMore.map { it.song }
-                                prev.copy(
-                                    items = prev.items + uniqueMore,
-                                    nextPage = nextPageAfter,
-                                )
-                            }
-                        }
-                        if (appendedSongs.isNotEmpty()) {
-                            onAppendToFeedQueue(appendedSongs)
-                        }
-                    }
-                } finally {
-                    loadingMore = false
-                }
-            }
+            appendMoreTracks(feedSource, advanceAfterLoad = false)
         }
     }
 
@@ -279,14 +322,15 @@ fun ExploreFeedScreen(
         val cur = ExploreFeedSession.state.value
         if (cur.items.isEmpty()) return
         val nextRaw = cur.activeIndex + delta
-        // Swiping past the last item (or reaching track 25) seamlessly triggers a fresh feed batch.
+        // Swiping past the last item smoothly appends more tracks and advances without cancelling in-flight loads.
         if (delta > 0 && nextRaw >= cur.items.size) {
             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            loadFreshBatch(feedSource, isExplicitRefresh = true)
+            appendMoreTracks(feedSource, advanceAfterLoad = true)
             return
         }
         val clamped = nextRaw.coerceIn(0, cur.items.lastIndex)
         if (clamped == cur.activeIndex) return
+        pendingAdvanceAfterLoad = false
         ExploreFeedSession.setActiveIndex(clamped)
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         onPlayFeedAt(cur.items.map { it.song }, clamped)
@@ -313,7 +357,7 @@ fun ExploreFeedScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            if (refreshingBatch) {
+            if (refreshingBatch || (loadingMore && pendingAdvanceAfterLoad)) {
                 CircularProgressIndicator(
                     color = Color.White,
                     strokeWidth = 1.8.dp,
@@ -328,7 +372,11 @@ fun ExploreFeedScreen(
                 )
             }
             Text(
-                text = activeItem?.reason ?: feedSource.label,
+                text = if (loadingMore && pendingAdvanceAfterLoad) {
+                    "正在加载更多推荐…"
+                } else {
+                    activeItem?.reason ?: feedSource.label
+                },
                 color = Color.White.copy(alpha = 0.94f),
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
@@ -426,6 +474,41 @@ fun ExploreFeedScreen(
 
             else -> {
                 playerContent(displayedSong, topHeader, ::stepBy)
+            }
+        }
+
+        if (displayedSong != null && errorMessage != null && !loadingMore && !refreshingBatch) {
+            Surface(
+                color = Color(0xCC181A22),
+                shape = CircleShape,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 74.dp, start = 20.dp, end = 20.dp)
+                    .border(0.8.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                    .clickable {
+                        errorMessage = null
+                        appendMoreTracks(feedSource, advanceAfterLoad = true)
+                    },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.9f),
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Text(
+                        text = "${errorMessage.orEmpty()} · 点此重试",
+                        color = Color.White.copy(alpha = 0.92f),
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
 

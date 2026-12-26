@@ -2685,7 +2685,13 @@ private fun NightingaleApp(
             onPlayPause = {
                 togglePlayPause()
             },
-            onNext = { controller?.seekToNextMediaItem() },
+            onNext = {
+                if (onVerticalFeedSwipe != null) {
+                    onVerticalFeedSwipe(1)
+                } else {
+                    controller?.seekToNextMediaItem()
+                }
+            },
             onPrevious = { controller?.seekToPrevious() },
             previousRestarts = {
                 controller?.let {
@@ -2738,7 +2744,7 @@ private fun NightingaleApp(
             queue = player.queue,
             queueIndex = player.queueIndex,
             hasPrevious = player.hasPrevious,
-            hasNext = player.hasNext,
+            hasNext = if (onVerticalFeedSwipe != null) true else player.hasNext,
             repeatMode = player.repeatMode,
             shuffleEnabled = shuffleEnabled,
             autoplayEnabled = autoplayEnabled,
