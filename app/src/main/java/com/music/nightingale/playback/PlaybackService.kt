@@ -5213,7 +5213,7 @@ class PlaybackService : MediaLibraryService() {
         // Read now, not after the delay: it describes the failure, and the
         // connection may be back by then.
         val networkFault = isNetworkFault(error)
-        if (networkFault) {
+        if (networkFault || error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED) {
             Http.evictIdleConnections()
         }
         scope.launch(TrackLog.about(mediaId)) {
