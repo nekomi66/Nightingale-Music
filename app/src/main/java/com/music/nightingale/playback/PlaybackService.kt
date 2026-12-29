@@ -4749,26 +4749,31 @@ class PlaybackService : MediaLibraryService() {
             networkWasLost = false
             if (!switchedOrReconnected) return
 
-            // Evict dead half-open sockets bound to the previous interface and
-            // drop IP-bound / stale signed CDN URLs before ExoPlayer retries.
+            // Evict dead half-open sockets bound to the previous interface.
             Http.evictIdleConnections()
-            StreamChoice.clearAll()
 
             scope.launch {
                 recoveries.clear()
                 bufferingStallRetries.clear()
                 val exoPlayer = player ?: return@launch
                 if (speakers.active) return@launch
-                if (exoPlayer.currentMediaItem == null) return@launch
+                val currentItem = exoPlayer.currentMediaItem
+                if (currentItem == null) {
+                    StreamChoice.clearAll()
+                    return@launch
+                }
                 val stuck = exoPlayer.playbackState == Player.STATE_BUFFERING ||
                     exoPlayer.playbackState == Player.STATE_IDLE ||
                     exoPlayer.playerError != null
-                if (exoPlayer.playWhenReady && stuck) {
-                    softReloadCurrentTrack(
-                        exoPlayer = exoPlayer,
-                        reason = "network_switched",
-                        forceResetAttempts = true,
-                    )
+                if (stuck) {
+                    StreamChoice.clearAll()
+                    if (exoPlayer.playWhenReady) {
+                        softReloadCurrentTrack(
+                            exoPlayer = exoPlayer,
+                            reason = "network_switched",
+                            forceResetAttempts = true,
+                        )
+                    }
                 }
             }
         }

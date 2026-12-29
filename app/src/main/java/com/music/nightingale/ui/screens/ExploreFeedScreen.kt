@@ -176,6 +176,8 @@ fun ExploreFeedScreen(
      * Never cancels an already in-flight append request when the user swipes repeatedly at the tail;
      * instead marks [pendingAdvanceAfterLoad] so playback advances seamlessly as soon as tracks land.
      */
+    var lastAppendFailedAtMs by remember { mutableStateOf(0L) }
+
     fun appendMoreTracks(targetSource: ExploreFeedSource, advanceAfterLoad: Boolean) {
         if (advanceAfterLoad) pendingAdvanceAfterLoad = true
         if (loadingMore || refreshingBatch || loadingInitial) return
@@ -187,7 +189,7 @@ fun ExploreFeedScreen(
         val expectedBatchId = cur.batchId
         val gen = loadGeneration
         loadingMore = true
-        errorMessage = null
+        if (advanceAfterLoad) errorMessage = null
         prefetchJob = scope.launch {
             try {
                 val snap = ExploreFeedSession.state.value
@@ -201,17 +203,23 @@ fun ExploreFeedScreen(
                         seenKeys = seen,
                         pageSize = ExploreFeedSession.AUTO_REFRESH_AT_TRACK,
                     )
-                }.getOrDefault(emptyList<com.music.nightingale.data.domestic.ExploreFeedItem>() to (snap.nextPage + 1))
+                }.getOrDefault(emptyList<com.music.nightingale.data.domestic.ExploreFeedItem>() to 1)
 
                 if (!isActive || gen != loadGeneration) return@launch
                 if (ExploreFeedSource.fromKey(AppSettings.exploreFeedSource.value) != targetSource) return@launch
 
                 if (more.isNotEmpty()) {
+                    lastAppendFailedAtMs = 0L
+                    errorMessage = null
                     var appendedSongs: List<Song> = emptyList()
                     var updatedAllSongs: List<Song> = emptyList()
                     var targetNextIndex = -1
                     var replacedWholeBatch = false
                     ExploreFeedSession.update { prev ->
+                        appendedSongs = emptyList()
+                        updatedAllSongs = emptyList()
+                        targetNextIndex = -1
+                        replacedWholeBatch = false
                         if (prev.source != targetSource || prev.batchId != expectedBatchId) {
                             prev
                         } else {
@@ -257,8 +265,18 @@ fun ExploreFeedScreen(
                         }
                     }
                 } else {
+                    lastAppendFailedAtMs = android.os.SystemClock.elapsedRealtime()
+                    // Reset nextPage so the next retry does not hammer a dead page.
+                    ExploreFeedSession.update { prev ->
+                        if (prev.source == targetSource && prev.batchId == expectedBatchId) {
+                            prev.copy(nextPage = 1)
+                        } else prev
+                    }
+                    val shouldAdvance = advanceAfterLoad || pendingAdvanceAfterLoad
                     pendingAdvanceAfterLoad = false
-                    errorMessage = "加载更多推荐失败，请稍后重试或切换推荐源"
+                    if (shouldAdvance) {
+                        errorMessage = "加载更多推荐失败，请稍后重试或切换推荐源"
+                    }
                 }
             } finally {
                 if (gen == loadGeneration) {
@@ -304,14 +322,17 @@ fun ExploreFeedScreen(
     }
 
     // Proactively prefetch and append the next batch whenever the listener is within 5 tracks
-    // of the end of the current feed — regardless of whether 25+ tracks have already been loaded.
+    // of the end of the current feed — with a 10s failure cooldown so offline/rate-limited
+    // states never spin in a tight loop.
     LaunchedEffect(session.activeIndex, session.items.size, session.batchId, feedSource) {
+        val now = android.os.SystemClock.elapsedRealtime()
         if (
             session.source == feedSource &&
             session.items.isNotEmpty() &&
             !loadingMore &&
             !refreshingBatch &&
             !loadingInitial &&
+            (lastAppendFailedAtMs == 0L || now - lastAppendFailedAtMs >= 10_000L) &&
             session.activeIndex >= (session.items.size - 5).coerceAtLeast(0)
         ) {
             appendMoreTracks(feedSource, advanceAfterLoad = false)

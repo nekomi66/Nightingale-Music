@@ -241,7 +241,7 @@ internal class GlassPillMotion(
             try {
                 while (true) {
                     val now = withFrameNanos { it }
-                    val dt = if (last < 0) 0.0 else (now - last) / 1e9
+                    val dt = if (last < 0) 0.0 else ((now - last) / 1e9).coerceIn(0.0, 0.05)
                     last = now
                     if (!tick(dt, now / 1e9)) break
                 }

@@ -302,7 +302,7 @@ AVCodecContext* createContext(JNIEnv* env, const AVCodec* codec,
     jsize size = env->GetArrayLength(extraData);
     context->extradata_size = size;
     context->extradata =
-        (uint8_t*)av_malloc(size + AV_INPUT_BUFFER_PADDING_SIZE);
+        (uint8_t*)av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
     if (!context->extradata) {
       LOGE("Failed to allocate extradata.");
       releaseContext(context);

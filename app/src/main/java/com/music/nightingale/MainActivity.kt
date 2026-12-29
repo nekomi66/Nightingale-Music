@@ -3927,16 +3927,20 @@ private fun NightingaleApp(
                                     // must not update its timestamp and push it to the top.
                                     when (entity.entityType) {
                                         EntityType.TRACK -> {
-                                            // Play the track by its video id
-                                            playRadio(
-                                                com.music.nightingale.data.model.Song(
-                                                    videoId = entity.id,
-                                                    title = entity.title,
-                                                    artist = entity.subtitle,
-                                                    thumbnailUrl = entity.artworkUrl,
-                                                ),
-                                                QueueSource(entity.title, PlaybackSourceType.SEARCH),
-                                            )
+                                            if (entity.id.startsWith("q:")) {
+                                                viewModel.searchFor(entity.title)
+                                            } else {
+                                                // Play the track by its video id
+                                                playRadio(
+                                                    com.music.nightingale.data.model.Song(
+                                                        videoId = entity.id,
+                                                        title = entity.title,
+                                                        artist = entity.subtitle,
+                                                        thumbnailUrl = entity.artworkUrl,
+                                                    ),
+                                                    QueueSource(entity.title, PlaybackSourceType.SEARCH),
+                                                )
+                                            }
                                         }
                                         EntityType.ALBUM, EntityType.ARTIST, EntityType.PLAYLIST, EntityType.OTHER -> {
                                             viewModel.openDetail(

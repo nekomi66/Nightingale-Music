@@ -1619,6 +1619,7 @@ object SourceResolver {
     private fun trustsReportedDuration(kind: SourceKind): Boolean = when (kind) {
         SourceKind.NETEASE,
         SourceKind.BILIBILI,
+        SourceKind.KUWO,
         SourceKind.KUGOU_CONCEPT,
         SourceKind.QISHUI,
         -> true

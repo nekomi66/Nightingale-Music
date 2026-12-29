@@ -178,7 +178,7 @@ object ExploreFeedRepository {
     private suspend fun fetchNetease(page: Int, limit: Int): List<ExploreFeedItem> {
         val cfgId = configIdFor(SourceKind.NETEASE, "netease")
         val loggedIn = NeteaseCookieStore.isLoggedIn
-        val cycle = ((page - 1) / 4).coerceAtLeast(0)
+        val cycle = ((page - 1) / 6).coerceAtLeast(0)
         val fetchWindow = (limit * (cycle + 1)).coerceAtMost(200)
         fun slicePage(list: List<com.music.nightingale.data.neri.NeteaseTrack>): List<com.music.nightingale.data.neri.NeteaseTrack> {
             if (list.isEmpty() || cycle == 0) return list.take(limit)
@@ -186,7 +186,7 @@ object ExploreFeedRepository {
             val tail = list.drop(offset)
             return if (tail.size >= limit) tail.take(limit) else (tail + list.take(limit - tail.size))
         }
-        val (tracks, reason) = when ((page - 1) % 4) {
+        val (tracks, reason) = when ((page - 1) % 6) {
             0 -> {
                 val list = runCatching { NeteaseClient.getDailyRecommendedSongs(limit = fetchWindow) }
                     .getOrDefault(emptyList())
@@ -198,18 +198,29 @@ object ExploreFeedRepository {
                 } else {
                     emptyList()
                 }
-                if (fm.isNotEmpty()) {
+                if (fm.size >= (limit / 2).coerceAtLeast(6)) {
                     fm to "网易云 · 私人漫游 FM"
                 } else {
                     val hot = runCatching { NeteaseClient.getPlaylistTracks(3778678L, limit = fetchWindow) }
                         .getOrDefault(emptyList())
-                    slicePage(hot) to "网易云 · 热歌推荐"
+                    val merged = (fm + slicePage(hot)).distinctBy { it.id }.take(limit)
+                    merged to if (fm.isNotEmpty()) "网易云 · 私人漫游 & 热歌" else "网易云 · 热歌推荐"
                 }
             }
             2 -> {
                 val soaring = runCatching { NeteaseClient.getPlaylistTracks(19723756L, limit = fetchWindow) }
                     .getOrDefault(emptyList())
                 slicePage(soaring) to "网易云 · 飙升发现"
+            }
+            3 -> {
+                val newSongs = runCatching { NeteaseClient.getPlaylistTracks(3779629L, limit = fetchWindow) }
+                    .getOrDefault(emptyList())
+                slicePage(newSongs) to "网易云 · 新歌榜"
+            }
+            4 -> {
+                val original = runCatching { NeteaseClient.getPlaylistTracks(2884035L, limit = fetchWindow) }
+                    .getOrDefault(emptyList())
+                slicePage(original) to "网易云 · 原创发现"
             }
             else -> {
                 val fresh = runCatching { NeteaseClient.getPersonalizedNewSongs(limit = fetchWindow) }
@@ -250,7 +261,8 @@ object ExploreFeedRepository {
 
     /**
      * Fetches a fresh batch that actively avoids [seenKeys], automatically advancing
-     * to the next page if the current page is mostly already heard.
+     * to the next page if the current page is mostly already heard, resetting cleanly
+     * to page 1 (or falling back to [ExploreFeedSource.MIXED]) instead of dead-ending.
      * Returns `(items, nextPageAfterFetch)`.
      */
     suspend fun fetchFreshBatch(
@@ -262,8 +274,8 @@ object ExploreFeedRepository {
         var page = startPage.coerceAtLeast(1)
         val collected = ArrayList<ExploreFeedItem>(pageSize)
         val localSeen = HashSet<String>(seenKeys)
-        val minTarget = (pageSize / 2).coerceIn(8, 15)
-        repeat(3) { attempt ->
+        val minTarget = (pageSize / 2).coerceIn(8, 12)
+        repeat(2) { attempt ->
             val batch = fetchBatch(
                 source = source,
                 page = page,
@@ -276,25 +288,30 @@ object ExploreFeedRepository {
                 collected += item
             }
             if (collected.size >= minTarget) return collected.take(pageSize) to page
-            // If there were no seenKeys to filter out and the first request still returned empty,
-            // try one more page before giving up in case a single sub-feed/rank was empty.
             if (attempt >= 1 && collected.isEmpty() && localSeen.isEmpty()) {
-                return emptyList<ExploreFeedItem>() to page
+                return emptyList<ExploreFeedItem>() to 1
             }
         }
         if (collected.isNotEmpty()) return collected.take(pageSize) to page
-        // If all pages were exhausted against seenKeys, fetch a fresh shuffled batch without old filter.
-        repeat(2) {
-            val fallback = fetchBatch(
-                source = source,
-                page = page,
+        // Reset back to page 1 without seenKeys so a saturated single source wraps cleanly.
+        val resetBatch = fetchBatch(
+            source = source,
+            page = 1,
+            seenKeys = emptySet(),
+            pageSize = pageSize,
+        ).shuffled()
+        if (resetBatch.isNotEmpty()) return resetBatch to 2
+        // If a single source is currently rate-limited/down, fall back to MIXED so the stream keeps flowing.
+        if (source != ExploreFeedSource.MIXED) {
+            val mixedFallback = fetchBatch(
+                source = ExploreFeedSource.MIXED,
+                page = 1,
                 seenKeys = emptySet(),
                 pageSize = pageSize,
             ).shuffled()
-            page++
-            if (fallback.isNotEmpty()) return fallback to page
+            if (mixedFallback.isNotEmpty()) return mixedFallback to 2
         }
-        return emptyList<ExploreFeedItem>() to page
+        return emptyList<ExploreFeedItem>() to 1
     }
 }
 

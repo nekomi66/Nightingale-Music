@@ -33,5 +33,6 @@
         <domain includeSubdomains="true">pstatp.com</domain>
         <domain includeSubdomains="true">snssdk.com</domain>
         <domain includeSubdomains="true">saavncdn.com</domain>
+        <domain includeSubdomains="true">kuwo.cn</domain>
     </domain-config>
 </network-security-config>

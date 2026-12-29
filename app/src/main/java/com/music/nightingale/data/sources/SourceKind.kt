@@ -157,6 +157,16 @@ enum class SourceKind(
         rank = 2,
     ),
 
+    KUWO(
+        label = "酷我音乐",
+        detail = "Kuwo Music streaming with lossless FLAC / 320kbps MP3, curated charts, and synced LRC lyrics.",
+        labels = listOf("FLAC", "320kbps", "LRC Lyrics"),
+        needsServer = false,
+        canServeLossless = true,
+        worthPrefetching = true,
+        rank = 2,
+    ),
+
     KUGOU_CONCEPT(
         label = "酷狗音乐概念版",
         detail = "酷狗音乐概念版（appid=3116）直连搜索、无损/320k 解析与每日自动签到领 VIP。",

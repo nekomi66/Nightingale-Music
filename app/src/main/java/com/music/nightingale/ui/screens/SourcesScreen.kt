@@ -936,6 +936,7 @@ private fun SourceRow(
                 SourceKind.SUBSONIC -> SfIcons.Extension
                 SourceKind.NETEASE -> SfIcons.MusicNote
                 SourceKind.BILIBILI -> SfIcons.PlayCircle
+                SourceKind.KUWO -> SfIcons.MusicNote
                 SourceKind.KUGOU_CONCEPT -> SfIcons.GraphicEq
                 SourceKind.QISHUI -> SfIcons.AutoAwesome
                 SourceKind.JIOSAAVN -> SfIcons.GraphicEq

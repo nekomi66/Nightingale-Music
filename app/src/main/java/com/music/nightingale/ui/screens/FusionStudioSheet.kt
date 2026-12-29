@@ -340,15 +340,13 @@ private fun SourcesAndLyricsTab() {
         )
         Button(
             onClick = {
-                scope.launch {
-                    val res = com.music.nightingale.data.domestic.AutoCheckInManager.runAllCheckIns(force = true)
-                    statusMsg = "签到完成 · 酷狗：${res.kugou.summary}"
-                }
+                com.music.nightingale.data.domestic.AutoCheckInManager.launchAllCheckIns(force = true)
+                statusMsg = "已在后台启动全部签到（关闭弹窗不会中断酷狗广告 VIP 领取）"
             },
             enabled = !checkInState.running,
             colors = ButtonDefaults.buttonColors(containerColor = AccentRed),
         ) {
-            Text(if (checkInState.running) "正在签到..." else "立即全部签到", color = Color.White)
+            Text(if (checkInState.running) "后台签到中..." else "立即全部签到", color = Color.White)
         }
     }
 
@@ -414,11 +412,10 @@ private fun SourcesAndLyricsTab() {
             if (kugouState.isLoggedIn) {
                 TextButton(
                     onClick = {
-                        scope.launch {
-                            val r = com.music.nightingale.data.domestic.KugouConceptClient.claimDailyVip()
-                            statusMsg = "酷狗签到：${r.summary}"
-                        }
+                        com.music.nightingale.data.domestic.AutoCheckInManager.launchKugouClaim()
+                        statusMsg = "已在后台领取酷狗听歌+广告 VIP（关闭页面不中断）"
                     },
+                    enabled = !checkInState.running,
                 ) { Text("领今日VIP", color = AccentRed) }
                 TextButton(
                     onClick = {
@@ -433,10 +430,10 @@ private fun SourcesAndLyricsTab() {
     // 3. 汽水音乐（Soda Music / Luna）
     FusionCard(
         title = "汽水音乐（Soda Music / Luna）",
-        subtitle = "参考 MeloX-Android / mygo-music-qishui · 支持多源搜索、猜你喜欢推荐流与每日打卡",
+        subtitle = "参考 MeloX-Android / mygo-music-qishui · 支持多源搜索、猜你喜欢推荐流与权益检查",
     ) {
         Text(
-            text = if (sodaState.isLoggedIn) "汽水状态：已绑定账号 Cookie" else "汽水状态：游客可浏览推荐与搜索（用登录弹窗扫码后可访问个人歌单）",
+            text = if (sodaState.isLoggedIn) "汽水状态：已绑定账号 Cookie" else "汽水状态：游客可浏览推荐与搜索（用登录弹窗网页/扫码登录后可访问个人歌单）",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onBackground,
         )
@@ -457,10 +454,11 @@ private fun SourcesAndLyricsTab() {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
-                    if (sodaCookieInput.isNotBlank() || sodaBaseInput.isNotBlank()) {
+                    val baseChanged = sodaBaseInput.trim() != sodaState.customBaseUrl.trim()
+                    if (sodaCookieInput.isNotBlank() || baseChanged) {
                         com.music.nightingale.data.domestic.SodaMusicStore.saveCookie(
                             rawCookie = sodaCookieInput.ifBlank { sodaState.cookie },
-                            customBaseUrl = sodaBaseInput,
+                            customBaseUrl = sodaBaseInput.trim(),
                         )
                         sodaCookieInput = ""
                         statusMsg = "汽水音乐配置已加密保存"

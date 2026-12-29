@@ -618,6 +618,7 @@ class DomesticMusicBackend(
             song.localUri != null || song.localPath != null -> "本地音乐"
             kind == SourceKind.NETEASE -> "网易云音乐"
             kind == SourceKind.KUGOU_CONCEPT -> "酷狗音乐概念版"
+            kind == SourceKind.KUWO -> "酷我音乐"
             kind == SourceKind.QISHUI -> "汽水音乐"
             kind == SourceKind.BILIBILI -> "Bilibili 音乐"
             kind == SourceKind.SUBSONIC -> "Navidrome / OpenSubsonic"
@@ -1151,8 +1152,14 @@ class DomesticMusicBackend(
          */
         suspend fun syncLikeToConnectedServices(song: Song, like: Boolean): Boolean {
             if (!NeteaseCookieStore.isLoggedIn) return false
-            val directId = song.videoId.substringAfterLast(':').toLongOrNull()
-                ?.takeIf { it > 0L && (song.videoId.contains("netease", ignoreCase = true) || song.videoId.all(Char::isDigit)) }
+            val parsed = SourceRegistry.parseTrackKey(song.videoId)
+            val directId = when {
+                parsed != null && SourceRegistry.config(parsed.first)?.kind == SourceKind.NETEASE ->
+                    parsed.second.toLongOrNull()?.takeIf { it > 0L }
+                song.videoId.all(Char::isDigit) ->
+                    song.videoId.toLongOrNull()?.takeIf { it > 0L }
+                else -> null
+            }
             val neteaseId = directId ?: runCatching {
                 val query = "${song.title} ${song.artist}".trim()
                 if (query.isBlank()) null

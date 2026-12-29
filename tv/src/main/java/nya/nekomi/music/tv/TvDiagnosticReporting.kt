@@ -45,7 +45,14 @@ object TvDiagnosticReporting {
                 runCatching {
                     Log.e(TAG, "Uncaught exception on ${thread.name}", throwable)
                     if (isEnabled(app)) {
-                        reportCrashSync(throwable, thread.name)
+                        val worker = Thread {
+                            runCatching { reportCrashSync(throwable, thread.name) }
+                        }.apply {
+                            isDaemon = true
+                            name = "tv-crash-report"
+                        }
+                        worker.start()
+                        runCatching { worker.join(1_500L) }
                     }
                 }
                 previous?.uncaughtException(thread, throwable)

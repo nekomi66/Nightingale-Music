@@ -743,13 +743,19 @@ data class SodaEntitlement(
 internal fun sodaNormalizeEpochMs(raw: Long): Long =
     if (raw > 0L && raw < 10_000_000_000L) raw * 1000L else raw
 
+private fun JsonObject.firstPositiveExpireMs(): Long {
+    val raw = listOfNotNull(
+        longValue("expire_at"),
+        longValue("expire_time"),
+        longValue("end_time"),
+        longValue("valid_until"),
+    ).firstOrNull { it > 0L } ?: 0L
+    return sodaNormalizeEpochMs(raw)
+}
+
 /**
- * Evaluates only the real entitlements present in `commerce_info`.
- *
- * Soda's "watch an ad for VIP listening time" reward is issued by the Pangle
- * ad SDK and cannot be claimed through pure HTTP, so this no longer calls
- * `apply_free_vip`. When nothing is active the message says the task must be
- * completed in the Soda app.
+ * Evaluates real entitlements present in `commerce_info` (membership,
+ * `activity_free_vip`, `play_entitlements`, `incentive`, and `benefit_base`).
  */
 fun evaluateSodaEntitlement(
     commerceBody: String,
@@ -760,26 +766,54 @@ fun evaluateSodaEntitlement(
     val root = parseSodaJsonObject(commerceBody) ?: return null
     if (parseSodaApiError(root) != null) return null
     val commerce = root["data"] as? JsonObject ?: root
+
     val activity = commerce["activity_free_vip"] as? JsonObject
-    if (activity?.stringValue("latest_apply_date").orEmpty() == today) {
-        return SodaEntitlement(true, "今日活动VIP已领取")
+    if (activity != null) {
+        if (activity.stringValue("latest_apply_date") == today) {
+            return SodaEntitlement(true, "今日活动VIP已领取")
+        }
+        val actExpire = activity.firstPositiveExpireMs()
+        if (actExpire > nowMs) {
+            val until = Instant.ofEpochMilli(actExpire).atZone(BEIJING_ZONE).format(ENTITLEMENT_TIME_FMT)
+            return SodaEntitlement(true, "活动VIP有效至 $until")
+        }
     }
+
     val membership = commerce["membership"] as? JsonObject
+    val membershipHasData = membership != null && membership.isNotEmpty()
     val membershipType = membership?.stringValue("membership_type").orEmpty().lowercase(Locale.ROOT)
-    val membershipExpire = membership?.longValue("expire_time") ?: 0L
+    val membershipExpire = membership?.firstPositiveExpireMs() ?: 0L
     val memberActive = membership?.boolValue("is_membership") == true &&
-        membershipType in setOf("svip", "vip", "free_vip") &&
-        membershipExpire >= 0L &&
-        (membershipExpire == 0L || sodaNormalizeEpochMs(membershipExpire) > nowMs)
-    val commerceHasMembership = commerce.containsKey("membership")
-    if (if (commerceHasMembership) memberActive else sessionIsVip) {
-        return SodaEntitlement(true, "汽水音乐会员有效")
+        (membershipType.isBlank() || membershipType != "none") &&
+        (membershipExpire == 0L || membershipExpire > nowMs)
+    if (if (membershipHasData) memberActive else sessionIsVip) {
+        val until = if (membershipExpire > nowMs) {
+            "至 " + Instant.ofEpochMilli(membershipExpire).atZone(BEIJING_ZONE).format(ENTITLEMENT_TIME_FMT)
+        } else ""
+        return SodaEntitlement(true, "汽水音乐会员有效$until")
     }
-    val playExpire = (commerce["play_entitlements"] as? JsonObject)?.longValue("expire_at") ?: 0L
-    val freeExpire = sodaNormalizeEpochMs(playExpire)
-    if (freeExpire > nowMs) {
-        val until = Instant.ofEpochMilli(freeExpire).atZone(BEIJING_ZONE).format(ENTITLEMENT_TIME_FMT)
+
+    // Check play_entitlements, incentive, and benefit_base (object or array forms)
+    val freeCandidates = mutableListOf<Long>()
+    for (key in listOf("play_entitlements", "incentive", "benefit_base")) {
+        when (val node = commerce[key]) {
+            is JsonObject -> {
+                val exp = node.firstPositiveExpireMs()
+                if (exp > 0L) freeCandidates += exp
+                (node["items"] as? JsonArray)?.forEach { el ->
+                    (el as? JsonObject)?.firstPositiveExpireMs()?.takeIf { it > 0L }?.let(freeCandidates::add)
+                }
+            }
+            is JsonArray -> node.forEach { el ->
+                (el as? JsonObject)?.firstPositiveExpireMs()?.takeIf { it > 0L }?.let(freeCandidates::add)
+            }
+            else -> Unit
+        }
+    }
+    val bestFreeExpire = freeCandidates.maxOrNull() ?: 0L
+    if (bestFreeExpire > nowMs) {
+        val until = Instant.ofEpochMilli(bestFreeExpire).atZone(BEIJING_ZONE).format(ENTITLEMENT_TIME_FMT)
         return SodaEntitlement(true, "今日畅听权益有效至 $until")
     }
-    return SodaEntitlement(false, "今日暂无有效会员/畅听权益，需在汽水 App 内完成广告任务领取")
+    return SodaEntitlement(false, "今日暂无有效会员/畅听权益（广告畅听需在汽水官方 App 内完成领取）")
 }

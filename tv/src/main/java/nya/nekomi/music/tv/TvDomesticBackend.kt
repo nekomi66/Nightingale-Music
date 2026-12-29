@@ -417,7 +417,8 @@ object TvDomesticBackend {
             if (!url.startsWith("http")) continue
             val freeTrialObj = item.optJSONObject("freeTrialInfo")
             val hasFreeTrial = freeTrialObj != null && (
-                freeTrialObj.optLong("end", 0L) > 0L || freeTrialObj.optLong("start", 0L) >= 0L
+                freeTrialObj.optLong("end", 0L) > freeTrialObj.optLong("start", 0L) &&
+                    freeTrialObj.optLong("end", 0L) > 0L
                 )
             val br = item.optInt("br", 0) / 1000
             val timeMs = item.optLong("time", 0L)

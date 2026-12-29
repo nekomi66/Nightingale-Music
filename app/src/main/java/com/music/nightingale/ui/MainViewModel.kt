@@ -2033,20 +2033,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Refreshes the core feed without blanking the current Play page first. */
     private suspend fun refreshHome(identity: String?) = coroutineScope {
-        val recent = async { YtMusicRepository.homeRecentlyPlayed() }
-        // Top Picks keeps to its hour; a pull refreshes the feed, not the
-        // picks, unless the hour has already turned over.
         if (topPicksJob?.isActive != true) loadTopPicks(identity, rebuild = false)
-        YtMusicRepository.home().onSuccess { feed ->
-            if (identity != listenerKey()) return@onSuccess
-            homeContinuation = feed.continuation
+        val shelves = runCatching {
+            com.music.nightingale.data.neri.MultiSourceFeedRepository.buildHomeShelves(
+                loggedIn = com.music.nightingale.data.neri.NeteaseCookieStore.isLoggedIn,
+            )
+        }.getOrDefault(emptyList())
+        if (identity != listenerKey()) return@coroutineScope
+        if (shelves.isNotEmpty()) {
             homeSeenTitles.clear()
-            val shelves = feed.shelves.withoutRepeatsOf(emptyList())
-                .filter { homeSeenTitles.add(it.title.lowercase(Locale.ROOT)) }
-            if (shelves.isNotEmpty()) _home.value = UiState.Success(shelves)
-        }
-        recent?.await()?.onSuccess { shelf ->
-            if (identity == listenerKey()) shelf?.let { publishHomeShelves(listOf(it), prepend = true) }
+            val deduped = shelves.filter { homeSeenTitles.add(it.title.lowercase(Locale.ROOT)) }
+            if (deduped.isNotEmpty()) _home.value = UiState.Success(deduped)
         }
     }
 
@@ -2575,8 +2572,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     return@collectLatest
                 }
                 val result = YtMusicRepository.searchTypeahead(input).getOrNull()
-                // If the field moved on, drop the result silently.
-                if (_query.value != input) {
+                // If the field moved on or search was submitted while suspended, drop the result silently.
+                if (searchSubmitted || _query.value != input) {
                     _typeaheadResults.value = emptyList()
                     return@collectLatest
                 }

@@ -588,6 +588,7 @@ object SourceRegistry {
         SourceKind.SUBSONIC -> SubsonicSource(config)
         SourceKind.NETEASE -> NeteaseSource(config)
         SourceKind.BILIBILI -> BiliSource(config)
+        SourceKind.KUWO -> KuwoSource(config)
         SourceKind.KUGOU_CONCEPT -> KugouConceptSource(config)
         SourceKind.QISHUI -> SodaMusicSource(config)
         SourceKind.JIOSAAVN -> JioSaavnSource(config)
@@ -657,6 +658,7 @@ object SourceRegistry {
     private val BUILT_IN_KINDS = listOf(
         SourceKind.NETEASE,
         SourceKind.KUGOU_CONCEPT,
+        SourceKind.KUWO,
         SourceKind.QISHUI,
         SourceKind.BILIBILI,
         SourceKind.JIOSAAVN,

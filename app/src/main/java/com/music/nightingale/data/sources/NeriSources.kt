@@ -453,3 +453,74 @@ class SodaMusicSource(
         }
     }
 }
+
+/**
+ * Kuwo Music (酷我音乐) [MusicSource] adapter.
+ */
+class KuwoSource(
+    override val config: SourceConfig,
+) : MusicSource, SourceRegistry.ConfigBacked {
+
+    override val configId: String get() = config.id
+    override val kind: SourceKind get() = SourceKind.KUWO
+    override val displayName: String get() = config.label.ifBlank { SourceKind.KUWO.label }
+
+    override suspend fun health(): SourceHealth =
+        SourceHealth.Ok("酷我音乐已就绪；免登录支持搜索、多档音质（FLAC / 320k / 128k）与同步歌词")
+
+    override suspend fun search(
+        query: String,
+        limit: Int,
+        waitForAll: Boolean,
+        request: StreamRequest?,
+        target: TrackMatcher.Target?,
+    ): List<Song> {
+        val searchQuery = query.trim()
+        if (searchQuery.isEmpty()) return emptyList()
+        return com.music.nightingale.data.domestic.KuwoMusicClient.searchSongs(searchQuery, limit)
+            .map { it.toSong(configId) }
+    }
+
+    override suspend fun stream(trackId: String, request: StreamRequest): SourceStream? {
+        val rid = trackId.substringBefore('|').trim()
+        if (rid.isEmpty()) return null
+        val preferLossless = request == StreamRequest.Lossless
+        val maxKbps = when (request) {
+            is StreamRequest.Capped -> request.maxKbps
+            else -> Int.MAX_VALUE
+        }
+        val resolved = com.music.nightingale.data.domestic.KuwoMusicClient.resolveStreamUrl(
+            rid = rid,
+            preferLossless = preferLossless,
+            maxKbps = maxKbps,
+        ) ?: return null
+        if (resolved.isPreview) return null
+        val isLossless = resolved.format.equals("flac", ignoreCase = true) || resolved.bitrateKbps >= 900
+        return SourceStream(
+            url = resolved.url,
+            format = StreamFormat(
+                codec = resolved.format.uppercase(),
+                kbps = resolved.bitrateKbps.takeIf { it > 0 },
+                bitDepth = if (isLossless) 16 else null,
+            ),
+            headers = com.music.nightingale.data.domestic.KuwoMusicClient.streamHeaders(),
+            belowRequest = preferLossless && !isLossless,
+            durationSec = resolved.durationSec.takeIf { it > 0 },
+            isPreview = resolved.isPreview,
+            fallbackUrls = resolved.fallbackUrls,
+        )
+    }
+
+    companion object {
+        fun com.music.nightingale.data.domestic.KuwoTrack.toSong(configId: String): Song = Song(
+            videoId = SourceRegistry.trackKey(configId, rid),
+            title = title,
+            artist = artist,
+            thumbnailUrl = coverUrl,
+            durationText = formatSec(durationSec),
+            albumName = album,
+            sourceQuality = if (hasLossless) "LOSSLESS" else "HIGH",
+            playbackSource = "酷我音乐",
+        )
+    }
+}

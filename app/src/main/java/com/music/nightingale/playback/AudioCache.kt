@@ -1449,6 +1449,7 @@ object AudioCache {
             val kind = key?.let { SourceRegistry.config(it.first)?.kind }
             (kind == SourceKind.NETEASE ||
                 kind == SourceKind.BILIBILI ||
+                kind == SourceKind.KUWO ||
                 kind == SourceKind.KUGOU_CONCEPT ||
                 kind == SourceKind.QISHUI ||
                 kind == SourceKind.SUBSONIC ||
@@ -2488,7 +2489,9 @@ object AudioCache {
         override fun getSize(): Long {
             closeUpstream()
             return try {
-                dataSource.open(DataSpec(uri))
+                val len = dataSource.open(DataSpec(uri))
+                isOpen = true
+                len
             } catch (error: IOException) {
                 -1L
             } finally {

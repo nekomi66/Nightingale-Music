@@ -1276,11 +1276,12 @@ object AppSettings {
      * an update should invalidate.
      */
     fun consumeVersionUpdate(currentVersionCode: Int): Boolean {
+        val hasStored = prefs.contains(KEY_LAST_VERSION_CODE)
         val last = prefs.getInt(KEY_LAST_VERSION_CODE, currentVersionCode)
-        if (last != currentVersionCode) {
+        if (!hasStored || last != currentVersionCode) {
             prefs.edit().putInt(KEY_LAST_VERSION_CODE, currentVersionCode).apply()
         }
-        return currentVersionCode > last
+        return hasStored && currentVersionCode > last
     }
 
     /**

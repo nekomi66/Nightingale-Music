@@ -146,8 +146,10 @@ fun Modifier.snapshotBackdropSource(backdrop: SnapshotBackdrop, floor: Color = C
             scope.launch {
                 try {
                     // Only if nothing asked again, or let go, in the meantime.
-                    val still = layer.toImageBitmap()
-                    if (backdrop.handled == request && backdrop.generation == generation) backdrop.image = still
+                    val still = runCatching { layer.toImageBitmap() }.getOrNull()
+                    if (still != null && backdrop.handled == request && backdrop.generation == generation) {
+                        backdrop.image = still
+                    }
                 } finally {
                     graphicsContext.releaseGraphicsLayer(layer)
                 }

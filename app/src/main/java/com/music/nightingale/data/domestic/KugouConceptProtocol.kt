@@ -11,6 +11,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.io.InterruptedIOException
+import java.math.BigInteger
 import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -31,6 +32,7 @@ internal const val KUGOU_LITE_ANDROID_SALT = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA"
 internal const val KUGOU_WEB_SALT = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
 internal const val KUGOU_DEFAULT_GATEWAY = "https://gateway.kugou.com"
 internal const val KUGOU_ANDROID_UA = "Android12-AndroidPhone-11440-201-0-KugouLite-wifi"
+internal const val KUGOU_AD_PLAY_REPORT_UA = "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
 internal const val KUGOU_TOKEN_REFRESH_INTERVAL_MS = 6L * 24 * 60 * 60 * 1000L
 internal const val KUGOU_PLAYLIST_ROUTER = "cloudlist.service.kugou.com"
 
@@ -228,16 +230,33 @@ internal fun kugouSignWeb(params: Map<String, String>, body: String = ""): Strin
     return kugouMd5Hex("$KUGOU_WEB_SALT$sorted$body$KUGOU_WEB_SALT")
 }
 
+internal fun kugouCalculateMid(seed: String): String {
+    val bytes = MessageDigest.getInstance("MD5").digest(seed.toByteArray(Charsets.UTF_8))
+    return BigInteger(1, bytes).toString(10)
+}
+
+internal fun kugouNormalizeMid(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return kugouCalculateMid("nightingale")
+    if (trimmed.all { it in '0'..'9' }) return trimmed
+    // Migrate legacy 32-char hex mid to unsigned base-10 integer string.
+    if (trimmed.length == 32 && trimmed.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+        return runCatching { BigInteger(trimmed, 16).toString(10) }
+            .getOrElse { kugouCalculateMid(trimmed) }
+    }
+    return kugouCalculateMid(trimmed)
+}
+
 internal fun kugouDefaultAndroidParams(
     auth: KugouAuthSnapshot,
     nowSec: Long,
     extra: Map<String, String> = emptyMap(),
 ): LinkedHashMap<String, String> {
-    val mid = auth.mid.ifBlank { kugouMd5Hex("nightingale") }
+    val mid = kugouNormalizeMid(auth.mid)
     return linkedMapOf<String, String>().apply {
         put("dfid", auth.dfid.ifBlank { "-" })
         put("mid", mid)
-        put("uuid", mid)
+        put("uuid", "-")
         put("appid", KUGOU_LITE_APPID)
         put("clientver", KUGOU_LITE_CLIENTVER)
         put("clienttime", nowSec.toString())
@@ -300,7 +319,7 @@ internal fun buildKugouGatewayRequest(
     val headers = linkedMapOf<String, String>().apply {
         put("User-Agent", userAgent ?: KUGOU_ANDROID_UA)
         put("dfid", auth.dfid.ifBlank { "-" })
-        put("mid", auth.mid.ifBlank { kugouMd5Hex("nightingale") })
+        put("mid", params["mid"].orEmpty())
         put("clienttime", params["clienttime"].orEmpty())
         // Same internal markers the reference client sends on every request.
         put("kg-rc", "1")
@@ -733,7 +752,7 @@ private fun kugouAccess(
     val sqPrivilege = sq?.let(::kugouReadPrivilege) ?: 0
     val hqPrivilege = hq?.let(::kugouReadPrivilege) ?: 0
     val endMs = kugouHashOffsetEndMs(obj)
-    val trialByOffset = endMs > 0 && (durationSec <= 0 || endMs.toLong() < durationSec.toLong() * 10L * 9L / 10L)
+    val trialByOffset = endMs > 0 && (durationSec <= 0 || endMs.toLong() < durationSec.toLong() * 1000L * 9L / 10L)
     val paid = payType != 0
     val vipRequired = paid || (privilege > 0 && privilege != 8)
     return KugouAccess(

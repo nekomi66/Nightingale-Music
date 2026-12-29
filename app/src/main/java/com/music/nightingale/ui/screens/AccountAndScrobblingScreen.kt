@@ -189,8 +189,8 @@ fun AccountAndScrobblingScreen(
             RowDivider()
             SettingsRow(
                 icon = SfIcons.AutoAwesome,
-                title = "汽水音乐每日自动打卡",
-                subtitle = sodaState.lastCheckInMessage.ifBlank { autoCheckInState.soda.summary },
+                title = "汽水音乐每日权益检查",
+                subtitle = autoCheckInState.soda.summary.ifBlank { sodaState.lastCheckInMessage },
                 trailing = {
                     IosSwitch(
                         checked = sodaState.autoCheckInEnabled,
@@ -204,17 +204,12 @@ fun AccountAndScrobblingScreen(
             RowDivider()
             SettingsRow(
                 icon = SfIcons.History,
-                title = if (autoCheckInState.running) "正在执行签到…" else "立即执行全部签到",
-                subtitle = checkInStatus.ifBlank {
-                    "酷狗：${autoCheckInState.kugou.summary} · 网易云：${autoCheckInState.netease.summary} · 汽水：${autoCheckInState.soda.summary}"
-                },
+                title = if (autoCheckInState.running) "正在执行签到（后台持续运行）…" else "立即执行全部签到",
+                subtitle = "酷狗：${autoCheckInState.kugou.summary} · 网易云：${autoCheckInState.netease.summary} · 汽水：${autoCheckInState.soda.summary}",
                 onClick = {
                     if (autoCheckInState.running) return@SettingsRow
-                    checkInStatus = "正在执行签到…"
-                    coroutineScope.launch {
-                        val res = com.music.nightingale.data.domestic.AutoCheckInManager.runAllCheckIns(force = true)
-                        checkInStatus = "酷狗：${res.kugou.summary} · 网易云：${res.netease.summary} · 汽水：${res.soda.summary}"
-                    }
+                    checkInStatus = "已转入后台执行全部签到（关闭页面不中断）"
+                    com.music.nightingale.data.domestic.AutoCheckInManager.launchAllCheckIns(force = true)
                 },
             )
         }

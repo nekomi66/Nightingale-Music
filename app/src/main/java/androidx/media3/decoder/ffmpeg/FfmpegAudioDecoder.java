@@ -198,7 +198,7 @@ public final class FfmpegAudioDecoder
     switch (mimeType) {
       case MimeTypes.AUDIO_AAC:
       case MimeTypes.AUDIO_OPUS:
-        return initializationData.get(0);
+        return initializationData.isEmpty() ? null : initializationData.get(0);
       case MimeTypes.AUDIO_ALAC:
         return getAlacExtraData(initializationData);
       case MimeTypes.AUDIO_VORBIS:
@@ -211,7 +211,11 @@ public final class FfmpegAudioDecoder
     }
   }
 
+  @Nullable
   private static byte[] getAlacExtraData(List<byte[]> initializationData) {
+    if (initializationData.isEmpty()) {
+      return null;
+    }
     // FFmpeg's ALAC decoder expects an ALAC atom, which contains the ALAC "magic cookie", as extra
     // data. initializationData[0] contains only the magic cookie, and so we need to package it into
     // an ALAC atom. See:
@@ -227,7 +231,11 @@ public final class FfmpegAudioDecoder
     return alacAtom.array();
   }
 
+  @Nullable
   private static byte[] getVorbisExtraData(List<byte[]> initializationData) {
+    if (initializationData.size() < 2) {
+      return null;
+    }
     byte[] header0 = initializationData.get(0);
     byte[] header1 = initializationData.get(1);
     byte[] extraData = new byte[header0.length + header1.length + 6];

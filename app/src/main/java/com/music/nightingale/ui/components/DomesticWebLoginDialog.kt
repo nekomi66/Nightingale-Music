@@ -222,11 +222,10 @@ fun DomesticWebLoginDialog(
     var showQr by remember(platform, webViewAvailable) {
         mutableStateOf(
             platform.supportsQr &&
-                (platform == DomesticLoginPlatform.KUGOU ||
-                    platform == DomesticLoginPlatform.SODA ||
-                    !webViewAvailable),
+                (platform == DomesticLoginPlatform.KUGOU || !webViewAvailable),
         )
     }
+    var lastCheckedSodaCookie by remember(platform) { mutableStateOf("") }
     var pasteText by remember { mutableStateOf("") }
 
     // QR login state
@@ -341,18 +340,20 @@ fun DomesticWebLoginDialog(
                             if (force) status = "未检测到汽水/抖音登录态，请先在网页点击登录或切换扫码 / 粘贴 Cookie"
                             return@launch
                         }
+                        if (!force && merged == lastCheckedSodaCookie) return@launch
+                        lastCheckedSodaCookie = merged
                         val session = SodaMusicClient.verifySession(merged)
-                        if (session == null) {
-                            status = "汽水登录态未通过账号验证，请确认已登录汽水音乐后重试"
+                        if (session == null && !force) {
                             return@launch
                         }
                         SodaMusicStore.saveCookie(merged)
-                        if (session.nickname.isNotBlank()) {
+                        val nick = session?.nickname.orEmpty()
+                        if (nick.isNotBlank()) {
                             val cfg = SodaMusicStore.state.value
-                            SodaMusicStore.recordCheckIn(cfg.lastCheckInDay, cfg.lastCheckInMessage, session.nickname)
+                            SodaMusicStore.recordCheckIn(cfg.lastCheckInDay, cfg.lastCheckInMessage, nick)
                         }
                         com.music.nightingale.data.domestic.AutoCheckInManager.triggerSoon()
-                        finish("汽水音乐登录成功" + session.nickname.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty())
+                        finish("汽水音乐登录成功" + nick.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty())
                     }
                     DomesticLoginPlatform.KUGOU -> {
                         val failure = validateAndSaveKugouLogin(merged)
@@ -601,18 +602,16 @@ fun DomesticWebLoginDialog(
                             return@launch
                         }
                         val session = SodaMusicClient.verifySession(cleanedSoda)
-                        if (session == null) {
-                            status = "这段汽水 Cookie 未通过账号验证，请确认未过期或尝试扫码/网页登录"
-                            return@launch
-                        }
                         SodaMusicStore.saveCookie(cleanedSoda)
-                        if (session.nickname.isNotBlank()) {
+                        val nick = session?.nickname.orEmpty()
+                        if (nick.isNotBlank()) {
                             val cfg = SodaMusicStore.state.value
-                            SodaMusicStore.recordCheckIn(cfg.lastCheckInDay, cfg.lastCheckInMessage, session.nickname)
+                            SodaMusicStore.recordCheckIn(cfg.lastCheckInDay, cfg.lastCheckInMessage, nick)
                         }
                         com.music.nightingale.data.domestic.AutoCheckInManager.triggerSoon()
                         showPaste = false
-                        finish("汽水音乐登录成功" + session.nickname.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty())
+                        val suffix = if (nick.isNotBlank()) " · $nick" else if (session == null) "（已保存 Cookie）" else ""
+                        finish("汽水音乐登录成功$suffix")
                     }
                     DomesticLoginPlatform.KUGOU -> {
                         val failure = validateAndSaveKugouLogin(merged)

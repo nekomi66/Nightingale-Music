@@ -112,6 +112,7 @@ object AutoCheckInManager {
         neteaseAccountAtLastSync = neAccount
         val neDay = if (resetNe) "" else prefs.getString(KEY_NE_DAY, "").orEmpty()
         val neMsg = if (resetNe) "" else prefs.getString(KEY_NE_MSG, "").orEmpty()
+        if (_state.value.running) return
         val kg = KugouConceptStore.state.value
         val soda = SodaMusicStore.state.value
         _state.value = AutoCheckInState(
@@ -309,6 +310,61 @@ object AutoCheckInManager {
     }
 
     /**
+     * Fires a full check-in on the application-scoped [triggerScope] so UI
+     * sheets/screens can be closed without cancelling Kugou's 3.5-minute ad-VIP
+     * cooldown loop.
+     */
+    fun launchAllCheckIns(force: Boolean = true) {
+        triggerScope.launch {
+            runCatching { runAllCheckIns(force = force) }.onFailure {
+                DiagnosticReporting.reportThrowable(it, "auto_checkin", "manual_all")
+            }
+        }
+    }
+
+    /**
+     * Fires a standalone Kugou Concept VIP claim on [triggerScope] and mirrors
+     * live progress + final status into [state].
+     */
+    fun launchKugouClaim() {
+        triggerScope.launch {
+            runCatching {
+                runMutex.withLock {
+                    val kgBefore = KugouConceptStore.state.value
+                    _state.value = _state.value.copy(
+                        running = true,
+                        kugou = _state.value.kugou.copy(summary = "正在领取酷狗概念版 VIP…"),
+                    )
+                    try {
+                        val kgStatus = checkInPlatform("酷狗概念版", kgBefore.isLoggedIn, kgBefore.lastCheckInDay) {
+                            val res = KugouConceptClient.claimDailyVip { step ->
+                                _state.value = _state.value.copy(
+                                    kugou = _state.value.kugou.copy(summary = step),
+                                )
+                            }
+                            PlatformCheckInStatus(
+                                "酷狗概念版",
+                                true,
+                                res.receiveDay,
+                                res.summary,
+                                res.success,
+                                retryable = !res.success && isRetryableCheckInFailure(res.summary),
+                            )
+                        }
+                        _state.value = _state.value.copy(running = false, kugou = kgStatus)
+                    } finally {
+                        if (_state.value.running) {
+                            _state.value = _state.value.copy(running = false)
+                        }
+                    }
+                }
+            }.onFailure {
+                DiagnosticReporting.reportThrowable(it, "auto_checkin", "manual_kugou")
+            }
+        }
+    }
+
+    /**
      * Runs one platform's check-in, turning an unexpected exception into a
      * retryable status instead of aborting the other platforms. Only genuinely
      * unexpected exceptions (network errors escaping the client, for example)
@@ -353,7 +409,11 @@ object AutoCheckInManager {
             )
         ) {
             checkInPlatform("酷狗概念版", true, kgBefore.lastCheckInDay) {
-                val res = KugouConceptClient.claimDailyVip()
+                val res = KugouConceptClient.claimDailyVip { step ->
+                    _state.value = _state.value.copy(
+                        kugou = _state.value.kugou.copy(summary = step),
+                    )
+                }
                 PlatformCheckInStatus(
                     "酷狗概念版",
                     true,

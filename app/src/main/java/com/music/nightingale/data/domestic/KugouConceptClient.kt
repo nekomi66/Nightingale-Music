@@ -82,8 +82,13 @@ object KugouConceptStore {
         val store = EncryptedPrefs.open(context, PREF_ENC, PREF_PLAIN)
         prefs = store
         var mid = store.getString(KEY_MID, "").orEmpty()
-        if (mid.isBlank()) {
-            mid = md5Hex(UUID.randomUUID().toString())
+        val normalizedMid = if (mid.isBlank()) {
+            kugouCalculateMid(UUID.randomUUID().toString())
+        } else {
+            kugouNormalizeMid(mid)
+        }
+        if (normalizedMid != mid) {
+            mid = normalizedMid
             store.edit().putString(KEY_MID, mid).apply()
         }
         val dfid = store.getString(KEY_DFID, "-").orEmpty().ifBlank { "-" }
@@ -100,6 +105,16 @@ object KugouConceptStore {
             lastCheckInMessage = store.getString(KEY_LAST_MSG, "").orEmpty(),
             lastTokenRefresh = store.getLong(KEY_LAST_TOKEN_REFRESH, 0L),
         )
+    }
+
+    @Synchronized
+    fun updateDfid(dfid: String) {
+        val clean = dfid.trim()
+        if (clean.isBlank() || clean == "-") return
+        val old = _state.value
+        if (old.dfid == clean) return
+        _state.value = old.copy(dfid = clean)
+        prefs?.edit()?.putString(KEY_DFID, clean)?.apply()
     }
 
     @Synchronized
@@ -496,24 +511,30 @@ object KugouConceptClient {
             if (results.size >= limit) return@withContext results.values.take(limit)
         }
 
-        // Rotate across Kugou curated rank feeds so each page yields fresh tracks.
+        // Rotate across Kugou curated rank feeds with bounded page depth (1..4) so
+        // infinite Explore pagination never requests out-of-range empty rank pages.
         val rankIds = intArrayOf(6666, 8888, 31308, 37361)
         val safePage = page.coerceAtLeast(1)
         val rankId = rankIds[(safePage - 1) % rankIds.size]
-        val rankPage = ((safePage - 1) / rankIds.size) + 1
-        val url = "https://mobilecdnbj.kugou.com/api/v3/rank/song" +
-            "?version=9108&ranktype=1&plat=0&pagesize=${limit.coerceIn(10, 30)}&area_code=1&page=$rankPage&rankid=$rankId&with_res_tag=0"
-        val body = runCatching {
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", "Android15-1070-11083-46-0-Discovery-wifi")
-                .get()
-                .build()
-            Http.apiClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) resp.body.string() else null
-            }
-        }.getOrNull()
-        body?.let(::parseKugouRecommendList).orEmpty().forEach { track ->
+        val rankPage = (((safePage - 1) / rankIds.size) % 4) + 1
+        fun fetchRankPage(p: Int): List<KugouTrack> {
+            val url = "https://mobilecdnbj.kugou.com/api/v3/rank/song" +
+                "?version=9108&ranktype=1&plat=0&pagesize=${limit.coerceIn(10, 30)}&area_code=1&page=$p&rankid=$rankId&with_res_tag=0"
+            val body = runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "Android15-1070-11083-46-0-Discovery-wifi")
+                    .get()
+                    .build()
+                Http.apiClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) resp.body.string() else null
+                }
+            }.getOrNull()
+            return body?.let(::parseKugouRecommendList).orEmpty()
+        }
+        val primary = fetchRankPage(rankPage)
+        val fetched = if (primary.isEmpty() && rankPage > 1) fetchRankPage(1) else primary
+        fetched.forEach { track ->
             results.putIfAbsent(track.hash.lowercase(), track)
         }
         results.values.take(limit)
@@ -1139,14 +1160,63 @@ object KugouConceptClient {
     }
 
     /**
-     * Kugou Concept Edition daily VIP claim, following develop202/kgcheckin:
-     * 1. refresh the weekly login token when due;
-     * 2. report a listened song to `/youth/v2/report/listen_song`;
-     * 3. claim up to eight ad rewards at `/youth/v1/ad/play_report`, waiting
-     *    30 seconds between successful claims (30002 = today's quota is done);
+     * Registers a valid device `dfid` with Kugou's risk service when the stored
+     * `dfid` is still `"-"`. Without a real `dfid`, `/youth/v1/ad/play_report`
+     * and `/youth/v2/report/listen_song` frequently fail with parameter or
+     * anti-fraud rejections.
+     */
+    private fun ensureRegisteredDfid(creds: KugouConceptStore.Credentials): KugouConceptStore.Credentials {
+        if (creds.dfid.isNotBlank() && creds.dfid != "-") return creds
+        val mid = kugouNormalizeMid(creds.mid)
+        val payload = JSONObject().apply {
+            put("mid", mid)
+            put("uuid", "-")
+            put("appid", KUGOU_LITE_APPID)
+            put("userid", creds.userid.ifBlank { "0" })
+        }.toString()
+        val encoded = android.util.Base64.encodeToString(
+            payload.toByteArray(Charsets.UTF_8),
+            android.util.Base64.NO_WRAP,
+        )
+        val resp = executeGatewayResult(
+            baseUrl = "https://userservice.kugou.com",
+            path = "/risk/v3/r_register_dev",
+            method = "POST",
+            extraParams = mapOf(
+                "platid" to "4",
+                "mid" to mid,
+                "userid" to creds.userid.ifBlank { "0" },
+            ),
+            jsonBody = encoded,
+            creds = creds,
+        )
+        val newDfid = resp.body?.let { raw ->
+            runCatching {
+                val root = JSONObject(raw)
+                val data = root.optJSONObject("data")
+                data?.optString("dfid").orEmpty()
+                    .ifBlank { root.optString("dfid") }
+                    .trim()
+            }.getOrNull()
+        }.orEmpty()
+        if (newDfid.isNotBlank() && newDfid != "-") {
+            KugouConceptStore.updateDfid(newDfid)
+            return KugouConceptStore.state.value
+        }
+        return creds
+    }
+
+    /**
+     * Kugou Concept Edition daily VIP claim:
+     * 1. ensure a registered `dfid` and refresh the weekly login token when due;
+     * 2. report a listened song + claim daily listen/upgrade VIP rewards;
+     * 3. claim up to eight ad rewards at `/youth/v1/ad/play_report` with the
+     *    DiscoveryDRADProtocol UA, live progress callbacks, and token/transient retries;
      * 4. read `/v1/get_union_vip` for the actual expiry.
      */
-    suspend fun claimDailyVip(): KugouCheckInResult = claimMutex.withLock {
+    suspend fun claimDailyVip(
+        onProgress: ((String) -> Unit)? = null,
+    ): KugouCheckInResult = claimMutex.withLock {
         withContext(Dispatchers.IO) {
         val today = beijingToday()
         val initial = KugouConceptStore.state.value
@@ -1159,6 +1229,7 @@ object KugouConceptClient {
         }
 
         val notes = mutableListOf<String>()
+        onProgress?.invoke("正在校验酷狗设备与登录态…")
         ensureFreshLoginToken()?.let { refresh ->
             if (refresh.authInvalid) {
                 KugouConceptStore.recordFailure(refresh.message)
@@ -1166,11 +1237,12 @@ object KugouConceptClient {
             }
             if (!refresh.success) notes += refresh.message
         }
-        val creds = KugouConceptStore.state.value
+        var creds = ensureRegisteredDfid(KugouConceptStore.state.value)
         if (!creds.isLoggedIn) {
             return@withContext KugouCheckInResult(false, "未登录酷狗概念版（请先粘贴 Cookie 或扫码登录）", today)
         }
 
+        onProgress?.invoke("正在领取听歌VIP…")
         val listenResp = executeGatewayResult(
             path = "/youth/v2/report/listen_song",
             method = "POST",
@@ -1180,47 +1252,103 @@ object KugouConceptClient {
             creds = creds,
         )
         val listen = parseKugouRewardResult(listenResp)
-        val listenOk = listen.status == 1 || listen.code == 130012
+        // Also trigger daily listen-song VIP recharge & upgrade reward endpoints.
+        val dailyRechargeResp = executeGatewayResult(
+            path = "/youth/v1/recharge/receive_vip_listen_song",
+            method = "POST",
+            extraParams = mapOf(
+                "source_id" to "90139",
+                "receive_day" to today,
+            ),
+            formBody = emptyMap(),
+            creds = creds,
+        )
+        val dailyRecharge = parseKugouRewardResult(dailyRechargeResp)
+        runCatching {
+            executeGatewayResult(
+                path = "/youth/v1/listen_song/upgrade_vip_reward",
+                method = "POST",
+                extraParams = mapOf(
+                    "kugouid" to creds.userid,
+                    "ad_type" to "1",
+                ),
+                formBody = emptyMap(),
+                creds = creds,
+            )
+        }
+        val listenOk = listen.status == 1 || listen.code == 130012 ||
+            dailyRecharge.status == 1 || dailyRecharge.code == 130012
         notes += when {
-            listen.status == 1 -> "听歌VIP 已领取"
-            listen.code == 130012 -> "听歌VIP 今日已领取"
+            listen.status == 1 || dailyRecharge.status == 1 -> "听歌VIP 已领取"
+            listen.code == 130012 || dailyRecharge.code == 130012 -> "听歌VIP 今日已领取"
             else -> "听歌VIP 领取失败" + listen.errorSuffix()
         }
 
         var adCount = 0
         var adExhausted = false
+        var adRiskBlocked = false
         var adFailure: String? = null
+        var tokenRefreshedOnce = false
         for (i in 1..8) {
             currentCoroutineContext().ensureActive()
             if (!sameAccount(creds)) {
                 return@withContext KugouCheckInResult(false, "登录账号已变化，已中止本次签到", today)
             }
-            val now = System.currentTimeMillis()
-            val adResp = executeGatewayResult(
-                path = "/youth/v1/ad/play_report",
-                method = "POST",
-                jsonBody = JSONObject().apply {
-                    put("ad_id", 12307537187L)
-                    put("play_start", now - 30_000L)
-                    put("play_end", now)
-                }.toString(),
-                creds = creds,
-            )
-            val ad = parseKugouRewardResult(adResp)
-            when {
-                ad.status == 1 -> {
-                    adCount++
-                    if (i < 8) delay(30_000L)
-                }
-                ad.code == 30002 -> {
-                    adExhausted = true
-                    break
-                }
-                else -> {
-                    adFailure = "广告VIP 第${i}次领取失败" + ad.errorSuffix()
-                    break
+            onProgress?.invoke("广告VIP 领取中 ($i/8)…")
+            var attempt = 0
+            var stepDone = false
+            while (attempt < 2 && !stepDone) {
+                attempt++
+                val now = System.currentTimeMillis()
+                val adResp = executeGatewayResult(
+                    path = "/youth/v1/ad/play_report",
+                    method = "POST",
+                    jsonBody = JSONObject().apply {
+                        put("ad_id", 12307537187L)
+                        put("play_start", now - 30_000L)
+                        put("play_end", now)
+                    }.toString(),
+                    userAgent = KUGOU_AD_PLAY_REPORT_UA,
+                    creds = creds,
+                )
+                val ad = parseKugouRewardResult(adResp)
+                when {
+                    ad.status == 1 -> {
+                        adCount++
+                        stepDone = true
+                        onProgress?.invoke("广告VIP 已领取 $adCount/8，等待冷却…")
+                        if (i < 8) delay(30_000L)
+                    }
+                    ad.code == 30002 -> {
+                        adExhausted = true
+                        stepDone = true
+                    }
+                    (ad.code == 20017 || ad.code == 20018) && !tokenRefreshedOnce -> {
+                        tokenRefreshedOnce = true
+                        val refreshed = ensureFreshLoginToken(force = true)
+                        if (refreshed?.success == true) {
+                            creds = KugouConceptStore.state.value
+                            continue
+                        }
+                        adFailure = "广告VIP 登录态已失效，请重新登录酷狗概念版"
+                        stepDone = true
+                    }
+                    ad.code == 20028 -> {
+                        adRiskBlocked = true
+                        adFailure = "广告VIP 触发酷狗风控验证（20028），建议在酷狗概念版 App 内手动看一次广告解除"
+                        stepDone = true
+                    }
+                    adResp.httpCode == 0 && attempt < 2 -> {
+                        delay(1_500L)
+                        continue
+                    }
+                    else -> {
+                        adFailure = "广告VIP 第${i}次领取失败" + ad.errorSuffix()
+                        stepDone = true
+                    }
                 }
             }
+            if (adExhausted || adFailure != null) break
         }
         when {
             adExhausted && adCount == 0 -> notes += "今日广告VIP次数已用光"
@@ -1269,12 +1397,10 @@ object KugouConceptClient {
             }
         }
 
-        // 30002 means the quota for today is already used up. Treat that as
-        // done so a second launch does not keep retrying, but keep a genuine
-        // listen/network failure retryable.
-        // A partial success followed by an ad error must stay retryable;
-        // otherwise today's remaining quota is silently lost.
-        val allDone = kugouIsDailyVipComplete(listenOk, adCount, adExhausted, adFailure)
+        // If listen VIP succeeded and ad VIP hit risk control (20028), treat as
+        // partial success so daily listen VIP is still recorded instead of looping.
+        val allDone = kugouIsDailyVipComplete(listenOk, adCount, adExhausted, adFailure) ||
+            (listenOk && adRiskBlocked)
         val summary = notes.joinToString(" · ").ifBlank { "已完成签到请求" }
         if (!sameAccount(creds)) {
             return@withContext KugouCheckInResult(false, "登录账号已变化，已丢弃本次签到结果", today)
