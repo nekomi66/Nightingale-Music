@@ -68,10 +68,10 @@ private data class UpstreamCredit(
 private val UPSTREAM_CREDITS = listOf(
     UpstreamCredit(
         name = "BitChord",
-        repo = "https://github.com/kushagrasinghx/BitChord",
+        repo = "https://github.com/TeamBitChord/BitChord",
         license = "GPL-3.0",
         role = "上游底座与二次开发来源",
-        contribution = "Nightingale Music 基于 BitChord 二次开发，继承其 Android 播放底座、Compose 视觉与动效体系、Liquid Glass / Haze、Media3 / USB DAC / FFmpeg / DSD 与插件系统。原始版权声明保留在相关源文件、LICENSE 与 NOTICE.md 中；本项目仅修改并扩展实现，不改变上游 GPL-3.0 许可。",
+        contribution = "Nightingale Music 基于 BitChord（TeamBitChord/BitChord）二次开发，继承其 Android 播放底座、Compose 视觉与动效体系、Liquid Glass / Haze、Media3 / USB DAC / FFmpeg / DSD 与插件系统。原始版权声明保留在相关源文件、LICENSE 与 NOTICE.md 中；本项目仅修改并扩展实现，不改变上游 GPL-3.0 许可。",
     ),
     UpstreamCredit(
         name = "NeriPlayer",
@@ -105,8 +105,8 @@ private val UPSTREAM_CREDITS = listOf(
         name = "KuGouMusicApi · KuGouLiteVipAutoClaim",
         repo = "https://github.com/MakcRe/KuGouMusicApi",
         license = "MIT / 协议参考",
-        role = "酷狗概念版与每日签到协议",
-        contribution = "参考酷狗音乐概念版签名协议、多品质音流解析、逐字 KRC 歌词、二维码与网页登录，以及每日听歌上报 / 广告 VIP 领取机制。",
+        role = "酷狗概念版接口与登录协议",
+        contribution = "参考酷狗音乐概念版签名协议、多品质音流解析、逐字 KRC 歌词、二维码与网页登录，以及每日听歌上报协议参考。",
     ),
     UpstreamCredit(
         name = "JamesDSP",
@@ -123,11 +123,11 @@ private val UPSTREAM_CREDITS = listOf(
         contribution = "参考 Airwindows (MIT) 泛音激励与空气感高频处理、BS2B (MIT) Bauer 双耳头影交叉馈送模型，以及 Freeverb (Public Domain) 早期反射声场拓扑，实现至臻母带增强与智能自适应声学控制。",
     ),
     UpstreamCredit(
-        name = "mygo-music-qishui · MeloX-Android",
+        name = "mygo-music-qishui · MeloX-Android · qishui-api",
         repo = "https://github.com/DaviRain-Su/mygo-music-qishui",
-        license = "开源协议参考",
+        license = "MIT / 开源协议参考",
         role = "汽水音乐曲库与推荐流",
-        contribution = "参考汽水音乐（Soda Music / Luna）扫码登录、个人歌单、搜索、推荐流与音轨解析设计，公开音轨按实际返回的 AAC/M4A 播放。",
+        contribution = "参考汽水音乐（Soda Music / Luna）网页与扫码登录、个人歌单、搜索、推荐流与音轨解析设计，公开音轨按实际返回的 AAC/M4A 播放。",
     ),
 )
 
@@ -338,8 +338,8 @@ fun AboutNightingaleContent() {
         SettingsRow(
             icon = SfIcons.Info,
             title = "上游项目",
-            subtitle = "BitChord（GPL-3.0）· 本项目基于其二次开发",
-            onClick = { openUrl(context, "https://github.com/kushagrasinghx/BitChord") },
+            subtitle = "BitChord（TeamBitChord · GPL-3.0）· 本项目基于其二次开发",
+            onClick = { openUrl(context, "https://github.com/TeamBitChord/BitChord") },
         )
         RowDivider()
         SettingsRow(

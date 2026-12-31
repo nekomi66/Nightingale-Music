@@ -1,6 +1,6 @@
 # Nightingale Music（夜莺音乐）
 
-> 我是 Nekomi。这个仓库是我在 [BitChord](https://github.com/kushagrasinghx/BitChord)（GPL-3.0）上面继续改出来的夜莺音乐——Android、TV、桌面和 Web 共用一套国内多源、歌词、播放缓存与音频 DSP。
+> 我是 Nekomi。这个仓库是我在 [BitChord](https://github.com/TeamBitChord/BitChord)（GPL-3.0）上面继续改出来的夜莺音乐——Android、TV、桌面和 Web 共用一套国内多源、歌词、播放缓存与音频 DSP。
 
 它不是一个从零写的项目。上游是 BitChord，我不是把它的名字和版权拿掉重来；版权声明、GPL-3.0 许可证和修改记录都留在 `LICENSE`、`NOTICE.md` 和源文件头部。我做的事，是在这套底座上把国内音源、播放链路和日常使用一点点补齐。
 
@@ -125,7 +125,7 @@ Release / APK 签名配置见 `keystore.properties.example` 与 `.github/workflo
 
 上游参考项目：
 
-- [BitChord](https://github.com/kushagrasinghx/BitChord) — GPL-3.0（上游底座、设计体系、Media3 / 原生音频基础）
+- [BitChord](https://github.com/TeamBitChord/BitChord) — GPL-3.0（上游底座、设计体系、Media3 / 原生音频基础）
 - [NeriPlayer](https://github.com/cwuom/NeriPlayer) — GPL-3.0（网易云 / Bilibili / Navidrome 多源、歌词与同步）
 - [BoomingMusic](https://github.com/mardous/BoomingMusic) — GPL-3.0（本地曲库、均衡器、ReplayGain 等）
 - [MonsterMusic](https://github.com/ZTFtrue/MonsterMusic) — Apache-2.0（DSP、频谱、变速变调参考）
