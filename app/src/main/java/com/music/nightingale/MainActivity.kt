@@ -843,6 +843,19 @@ private fun NightingaleApp(
     val legalDisclaimerAccepted by AppSettings.legalDisclaimerAccepted.collectAsStateWithLifecycle()
     val onboardingComplete by AppSettings.onboardingComplete.collectAsStateWithLifecycle()
     var showNewYearNotice by remember { mutableStateOf(NewYearNoticeGate.shouldShow(context)) }
+    LaunchedEffect(legalDisclaimerAccepted, onboardingComplete) {
+        if (!legalDisclaimerAccepted || !onboardingComplete || showNewYearNotice) return@LaunchedEffect
+        while (true) {
+            val waitMs = NewYearNoticeGate.msUntilWindowStart(context) ?: break
+            if (waitMs <= 0L) {
+                showNewYearNotice = true
+                break
+            }
+            // Re-check wall clock every 30s (and sleep exact remainder inside final minute)
+            // so device doze never delays the 2027-01-01 00:00:00 popup.
+            delay(minOf(waitMs, 30_000L))
+        }
+    }
     // Held through the slide away as well, so the glyphs don't turn dark over
     // the mesh while it is still on its way off the screen.
     val onboardingShown = remember { MutableTransitionState(!onboardingComplete) }

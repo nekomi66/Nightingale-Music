@@ -38,8 +38,8 @@ data class MonsterDspConfig(
     /** MonsterMusic Dual Coarse/Fine Speed (0.25x..3.0x, 0.01x precision) & Independent Pitch (0.5x..2.0x) */
     val playbackSpeed: Float = 1.0f,
     val playbackPitch: Float = 1.0f,
-    /** Toggle 32-band FFT frequency-reactive visualizer overlay on Now Playing cover */
-    val visualizerEnabled: Boolean = true,
+    /** Toggle 32-band FFT frequency-reactive visualizer overlay on Now Playing cover (default off) */
+    val visualizerEnabled: Boolean = false,
 )
 
 data class AudioSignalChainSnapshot(
@@ -98,7 +98,7 @@ object MonsterAudioBus {
             softLimiterEnabled = store.getBoolean("soft_limiter", true),
             playbackSpeed = store.getFloat("playback_speed", 1.0f).coerceIn(0.25f, 3.0f),
             playbackPitch = store.getFloat("playback_pitch", 1.0f).coerceIn(0.5f, 2.0f),
-            visualizerEnabled = store.getBoolean("visualizer_enabled", true),
+            visualizerEnabled = store.getBoolean("visualizer_enabled", false),
         )
     }
 
@@ -183,14 +183,19 @@ class MonsterDspAndVisualizerProcessor : BaseAudioProcessor() {
     private var chorusPos = 0
     private var chorusPhase = 0.0
 
-    // 512-point FFT buffers (zero allocation during playback)
-    private val fftN = 512
+    // 1024-point radix-2 FFT buffers with 50% overlap (zero allocation during playback)
+    private val fftN = 1024
+    private val fftHop = 512
     private val fftRing = FloatArray(fftN)
-    private var fftFill = 0
+    private var fftWritePos = 0
+    private var fftHopCount = 0
     private val fftReal = FloatArray(fftN)
     private val fftImag = FloatArray(fftN)
     private val hann = FloatArray(fftN) { i -> (0.5 * (1.0 - cos(2.0 * PI * i / (fftN - 1)))).toFloat() }
+    private val rawBands = FloatArray(32)
     private val smoothBands = FloatArray(32)
+    private var adaptiveFloorDb = -58f
+    private var adaptiveCeilDb = -10f
     private var fftFrameCounter = 0
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
@@ -220,13 +225,20 @@ class MonsterDspAndVisualizerProcessor : BaseAudioProcessor() {
         combL.forEach { it.fill(0f) }; combR.forEach { it.fill(0f) }
         combIdxL.fill(0); combIdxR.fill(0)
         chorusBufL.fill(0f); chorusBufR.fill(0f); chorusPos = 0
-        fftFill = 0
+        fftRing.fill(0f)
+        fftWritePos = 0
+        fftHopCount = 0
+        smoothBands.fill(0f)
+        if (MonsterAudioBus.hasSpectrumObservers) {
+            MonsterAudioBus.publishSpectrum(smoothBands)
+        }
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         val remaining = inputBuffer.remaining()
         if (remaining == 0) return
         val cfg = MonsterAudioBus.config.value
+        val runVisualizer = cfg.visualizerEnabled && MonsterAudioBus.hasSpectrumObservers
         val out = replaceOutputBuffer(remaining)
         val isFloat = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
         val bytesPerFrame = (if (isFloat) 4 else 2) * channels
@@ -319,13 +331,15 @@ class MonsterDspAndVisualizerProcessor : BaseAudioProcessor() {
                 }
             }
 
-            // Feed 32-band FFT spectrum analyzer (~30 Hz update)
-            if (cfg.visualizerEnabled) {
-                fftRing[fftFill++] = 0.5f * (l + r)
-                if (fftFill >= fftN) {
-                    fftFill = 0
+            // Feed 1024-point 50%-overlap FFT spectrum analyzer (~45 Hz when visible)
+            if (runVisualizer) {
+                fftRing[fftWritePos] = 0.5f * (l + r)
+                fftWritePos = (fftWritePos + 1) and (fftN - 1)
+                fftHopCount++
+                if (fftHopCount >= fftHop) {
+                    fftHopCount = 0
                     fftFrameCounter++
-                    if (fftFrameCounter % 3 == 0) {
+                    if (fftFrameCounter % 2 == 0) {
                         computeSpectrum32()
                     }
                 }
@@ -342,11 +356,18 @@ class MonsterDspAndVisualizerProcessor : BaseAudioProcessor() {
         out.flip()
     }
 
-    /** In-place 512-point radix-2 FFT binned logarithmically into 32 frequency bands. */
+    /**
+     * In-place 1024-point radix-2 FFT binned logarithmically into 32 perceptually
+     * balanced bands (36 Hz - 15.5 kHz) with fractional bin interpolation,
+     * pink-noise treble tilt, and adaptive dynamic range.
+     */
     private fun computeSpectrum32() {
+        val mask = fftN - 1
+        var idx = fftWritePos
         for (i in 0 until fftN) {
-            fftReal[i] = fftRing[i] * hann[i]
+            fftReal[i] = fftRing[idx] * hann[i]
             fftImag[i] = 0f
+            idx = (idx + 1) and mask
         }
         // Bit-reversal permutation
         var j = 0
@@ -391,27 +412,73 @@ class MonsterDspAndVisualizerProcessor : BaseAudioProcessor() {
         }
 
         val halfN = fftN / 2
-        val minF = 32.0
-        val maxF = (sampleRate / 2.0).coerceAtMost(16_000.0)
+        val minF = 36.0
+        val maxF = (sampleRate / 2.0).coerceAtMost(15_500.0)
         val binHz = sampleRate.toDouble() / fftN
+        var frameMaxDb = -90f
 
         for (b in 0 until 32) {
             val fLo = minF * (maxF / minF).pow(b / 32.0)
             val fHi = minF * (maxF / minF).pow((b + 1) / 32.0)
-            val loBin = (fLo / binHz).toInt().coerceIn(1, halfN - 1)
-            val hiBin = (fHi / binHz).toInt().coerceIn(loBin, halfN - 1)
-            var peakMag = 0f
-            for (k in loBin..hiBin) {
-                val mag = sqrt(fftReal[k] * fftReal[k] + fftImag[k] * fftImag[k]) / halfN
-                if (mag > peakMag) peakMag = mag
-            }
-            val db = (20.0 * log10(peakMag.toDouble().coerceAtLeast(1e-5))).toFloat()
-            val norm = ((db + 64f) / 58f).coerceIn(0f, 1f)
-            // Fast attack, smooth exponential decay
-            smoothBands[b] = if (norm > smoothBands[b]) {
-                smoothBands[b] * 0.35f + norm * 0.65f
+            val exactLo = fLo / binHz
+            val exactHi = fHi / binHz
+            val loBin = exactLo.toInt().coerceIn(1, halfN - 1)
+            val hiBin = exactHi.toInt().coerceIn(loBin, halfN - 1)
+
+            val energy: Float = if (hiBin == loBin) {
+                // Fractional linear interpolation so low bass bands stay distinct instead of duplicating bin 1
+                val centerBin = ((exactLo + exactHi) * 0.5).coerceIn(1.0, (halfN - 2).toDouble())
+                val i0 = centerBin.toInt()
+                val frac = (centerBin - i0).toFloat()
+                val m0 = sqrt(fftReal[i0] * fftReal[i0] + fftImag[i0] * fftImag[i0]) / halfN
+                val m1 = sqrt(fftReal[i0 + 1] * fftReal[i0 + 1] + fftImag[i0 + 1] * fftImag[i0 + 1]) / halfN
+                m0 * (1f - frac) + m1 * frac
             } else {
-                smoothBands[b] * 0.82f + norm * 0.18f
+                var peakMag = 0f
+                var sumSq = 0f
+                val count = (hiBin - loBin + 1)
+                for (k in loBin..hiBin) {
+                    val mag = sqrt(fftReal[k] * fftReal[k] + fftImag[k] * fftImag[k]) / halfN
+                    if (mag > peakMag) peakMag = mag
+                    sumSq += mag * mag
+                }
+                val rms = sqrt(sumSq / count)
+                peakMag * 0.58f + rms * 0.42f
+            }
+
+            // Pink-noise perceptual tilt (+14 dB across 32 bands) so mids & highs dance cleanly
+            val tiltDb = (b / 31f) * 14f - 2f
+            val db = (20.0 * log10(energy.toDouble().coerceAtLeast(1e-6))).toFloat() + tiltDb
+            if (db > frameMaxDb) frameMaxDb = db
+            rawBands[b] = db
+        }
+
+        // Slow adaptive ceiling so quiet acoustic songs stay lively and loud tracks don't flat-top
+        val targetCeil = frameMaxDb.coerceIn(-22f, -3f)
+        adaptiveCeilDb = if (targetCeil > adaptiveCeilDb) {
+            adaptiveCeilDb * 0.85f + targetCeil * 0.15f
+        } else {
+            adaptiveCeilDb * 0.992f + targetCeil * 0.008f
+        }
+        val floorDb = (adaptiveCeilDb - 44f).coerceIn(-68f, adaptiveFloorDb)
+        val spanDb = (adaptiveCeilDb - floorDb).coerceAtLeast(24f)
+
+        for (b in 0 until 32) {
+            val norm = ((rawBands[b] - floorDb) / spanDb).coerceIn(0f, 1f)
+            // Gentle power curve lifts mid-level detail while keeping noise floor clean
+            rawBands[b] = norm.pow(1.18f)
+        }
+
+        // Subtle 3-tap spatial smoothing for an organic wave silhouette + fast attack / smooth decay
+        for (b in 0 until 32) {
+            val prev = rawBands[(b - 1).coerceAtLeast(0)]
+            val curr = rawBands[b]
+            val next = rawBands[(b + 1).coerceAtMost(31)]
+            val blended = prev * 0.16f + curr * 0.68f + next * 0.16f
+            smoothBands[b] = if (blended > smoothBands[b]) {
+                smoothBands[b] * 0.28f + blended * 0.72f
+            } else {
+                smoothBands[b] * 0.78f + blended * 0.22f
             }
         }
         MonsterAudioBus.publishSpectrum(smoothBands)

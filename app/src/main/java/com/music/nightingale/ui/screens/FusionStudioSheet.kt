@@ -800,36 +800,16 @@ private fun CharacterMeterRow(label: String, value: Float) {
 @Composable
 private fun MonsterDspTab() {
     val cfg by MonsterAudioBus.config.collectAsStateWithLifecycle()
-    val spectrum by MonsterAudioBus.spectrum32.collectAsStateWithLifecycle()
     val chain by MonsterAudioBus.signalChain.collectAsStateWithLifecycle()
 
     FusionCard(
-        title = "32 段对数 FFT 实时频谱可视化（MonsterMusic）",
-        subtitle = "512 点零 GC 音频线程 FFT · 32 Hz – 16 kHz 对数频段平滑衰减",
+        title = "32 段对数 FFT 实时频谱可视化",
+        subtitle = "1024 点 50% 重叠零 GC FFT · 36 Hz – 15.5 kHz 分数频点插值与高帧率平滑",
     ) {
-        Canvas(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(92.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(Color(0xFF0A0A0D))
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-        ) {
-            val count = spectrum.size.coerceAtLeast(1)
-            val gap = 3.dp.toPx()
-            val barW = ((size.width - gap * (count - 1)) / count).coerceAtLeast(2f)
-            for (i in 0 until count) {
-                val mag = spectrum[i].coerceIn(0.04f, 1f)
-                val barH = size.height * mag
-                val x = i * (barW + gap)
-                drawRoundRect(
-                    brush = Brush.verticalGradient(listOf(AccentRed, Color(0xFFFF9F6E)), startY = size.height - barH, endY = size.height),
-                    topLeft = Offset(x, size.height - barH),
-                    size = Size(barW, barH),
-                    cornerRadius = CornerRadius(barW / 2f, barW / 2f),
-                )
-            }
-        }
+        LiveSpectrumCard(
+            modifier = Modifier.fillMaxWidth(),
+            heightDp = 96,
+        )
         FusionToggleRow(
             title = "开启实时频谱采集",
             checked = cfg.visualizerEnabled,

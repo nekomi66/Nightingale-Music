@@ -39,33 +39,44 @@ import java.util.TimeZone
 
 /**
  * Time-limited 2027 New Year announcement gate.
- * Active from 2026-12-31 00:00:00 to 2027-01-07 23:59:59 (UTC+8), shown once per device.
+ * Active from 2027-01-01 00:00:00 to 2027-01-07 23:59:59 (device local time), shown once per device.
  */
 object NewYearNoticeGate {
     private const val PREFS_NAME = "nightingale_settings"
     private const val KEY_SEEN_2027 = "new_year_2027_notice_seen"
 
-    private val windowStartMs: Long by lazy {
-        GregorianCalendar(TimeZone.getTimeZone("GMT+8")).apply {
-            set(2026, Calendar.DECEMBER, 31, 0, 0, 0)
+    private fun windowStartMs(): Long =
+        GregorianCalendar().apply {
+            set(2027, Calendar.JANUARY, 1, 0, 0, 0)
             set(Calendar.MILLISECOND, 0)
         }.timeInMillis
-    }
 
-    private val windowEndMs: Long by lazy {
-        GregorianCalendar(TimeZone.getTimeZone("GMT+8")).apply {
+    private fun windowEndMs(): Long =
+        GregorianCalendar().apply {
             set(2027, Calendar.JANUARY, 7, 23, 59, 59)
             set(Calendar.MILLISECOND, 999)
         }.timeInMillis
-    }
 
     fun isWindowActive(nowMs: Long = System.currentTimeMillis()): Boolean =
-        nowMs in windowStartMs..windowEndMs
+        nowMs in windowStartMs()..windowEndMs()
 
     fun shouldShow(context: Context, nowMs: Long = System.currentTimeMillis()): Boolean {
         if (!isWindowActive(nowMs)) return false
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return !prefs.getBoolean(KEY_SEEN_2027, false)
+    }
+
+    /**
+     * Returns milliseconds remaining until 2027-01-01 00:00:00, `0L` if already inside the
+     * active window and unseen, or `null` if already seen or past the window.
+     */
+    fun msUntilWindowStart(context: Context, nowMs: Long = System.currentTimeMillis()): Long? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_SEEN_2027, false)) return null
+        val end = windowEndMs()
+        if (nowMs > end) return null
+        val start = windowStartMs()
+        return (start - nowMs).coerceAtLeast(0L)
     }
 
     fun markSeen(context: Context) {
@@ -113,14 +124,14 @@ fun NewYearNoticeDialog(
                     .padding(horizontal = 22.dp, vertical = 22.dp),
             ) {
                 Text(
-                    text = "2027 新年快乐",
+                    text = "2027 啦，新年快乐呀~",
                     color = Color.White,
                     fontSize = 21.sp,
                     fontWeight = FontWeight.Bold,
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "跨年限定公告 · 展示至 2027 年 1 月 7 日",
+                    text = "2027 零点限定小纸条 · 展示至 1 月 7 日",
                     color = accentColor.copy(alpha = 0.92f),
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.Medium,
@@ -138,29 +149,28 @@ fun NewYearNoticeDialog(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        text = "明天就是 2027 年了，先祝大家新年快乐。新的一年少点烦心事，多听几首喜欢的歌。",
+                        text = "零点钟声敲响，2027 年悄悄来啦~ 先软软地抱一下，祝你新年快乐呀！新的一年要好好吃饭、早点睡觉，不开心的时候就戴上耳机，让喜欢的小曲儿陪你发会儿呆，开心的时候也要刚好随机到最爱的那一首喔。",
                         color = Color.White.copy(alpha = 0.92f),
                         fontSize = 14.sp,
-                        lineHeight = 21.sp,
+                        lineHeight = 21.5.sp,
                     )
                     Text(
-                        text = "趁着跨年把之前提得最多的几个老毛病和欠账一口气清了，顺手加了个新音源，这次主要改了这些：",
+                        text = "趁着跨年前，我也把夜莺音乐里那些爱闹小脾气的地方好好收拾了一遍：",
                         color = Color.White.copy(alpha = 0.78f),
                         fontSize = 13.5.sp,
                         lineHeight = 20.sp,
                     )
-                    NoticeBullet("新增酷我音乐音源：搜索、榜单、无损/高品音质和歌词都已经接好，音源页可直接开启。")
-                    NoticeBullet("修复酷狗概念版广告 VIP 领取失败：补全了设备注册与请求签名参数，自动签到和手动领取均可正常完成。")
-                    NoticeBullet("修复汽水音乐登录与权益解析：默认切换为更稳定的网页登录，权益与无损音质解析已按新接口重写。")
-                    NoticeBullet("修复推荐流滑到底部报错：补齐榜单循环与空页兜底，连续往下刷不会再弹出请求出错。")
-                    NoticeBullet("修复年度回顾网络歌曲无声：替换了残留的旧播放接口，现在正常走国内音源解析播放。")
-                    NoticeBullet("全仓历史隐患清理：同步修掉了后台播放、本地缓存、桌面端音频对齐、电视版焦点及一批老问题。")
+                    NoticeBullet("把酷我音乐也抱进来啦，想听的歌又多了一个小窝，去音源页点开就能用~")
+                    NoticeBullet("酷狗概念版和汽水音乐都乖乖的啦，登录、歌单连接和日常同步都哄好咯。")
+                    NoticeBullet("推荐流往下刷不会再突然闹别扭报错，年度回顾里的网络歌曲现在也会乖乖出声啦。")
+                    NoticeBullet("实时频谱重新捏得更顺滑啦，不过平时先默认帮你关着，免得挡住封面，想看的时候再去打开就行呀。")
+                    NoticeBullet("还有藏在各个角落里的陈年小 Bug，也趁着年前一股脑儿清干净啦。")
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = "谢谢这一年里帮忙抓 Bug、提建议的每一位朋友，2027 年继续慢慢打磨。",
-                        color = Color.White.copy(alpha = 0.72f),
+                        text = "谢谢这一年一直陪着夜莺音乐、帮忙捉虫的你呀，2027 年也请继续赖在这里慢慢听歌吧~",
+                        color = Color.White.copy(alpha = 0.76f),
                         fontSize = 13.sp,
-                        lineHeight = 19.sp,
+                        lineHeight = 19.5.sp,
                     )
                 }
 
@@ -177,7 +187,7 @@ fun NewYearNoticeDialog(
                     ),
                 ) {
                     Text(
-                        text = "知道了，2027 见",
+                        text = "抱走啦，2027 见~",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                     )

@@ -466,8 +466,8 @@ object AppSettings {
      */
     val showBestPart = MutableStateFlow(true)
 
-    /** Real-time 32-band monochrome FFT spectrum overlay along the bottom of Now Playing cover. */
-    val showNowPlayingSpectrum = MutableStateFlow(true)
+    /** Real-time 32-band FFT spectrum overlay along the bottom of Now Playing cover (default off). */
+    val showNowPlayingSpectrum = MutableStateFlow(false)
 
     /** Show the output / Listen Together pill under the player's transport. */
     val showListenTogetherButton = MutableStateFlow(false)
@@ -1121,7 +1121,7 @@ object AppSettings {
         showNerdStats.value = prefs.getBoolean(KEY_NERD_STATS, false)
         crashReportingEnabled.value = prefs.getBoolean(KEY_CRASH_REPORTING_ENABLED, true)
         showBestPart.value = prefs.getBoolean(KEY_BEST_PART, true)
-        showNowPlayingSpectrum.value = prefs.getBoolean(KEY_SHOW_SPECTRUM, true)
+        showNowPlayingSpectrum.value = prefs.getBoolean(KEY_SHOW_SPECTRUM, false)
         showListenTogetherButton.value = prefs.getBoolean(KEY_LISTEN_TOGETHER_BUTTON, false)
         reduceAnimation.value = prefs.getBoolean(KEY_REDUCE_ANIMATION, false)
         legalDisclaimerAccepted.value =

@@ -486,8 +486,46 @@ fun LiveSpectrumCard(
 ) {
     val bandsState = MonsterAudioBus.spectrum32.collectAsStateWithLifecycle()
     val accent = if (monochrome) Color.White else MaterialTheme.colorScheme.primary
-    val secondary = if (monochrome) Color.White.copy(alpha = 0.38f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.32f)
+    val secondary = if (monochrome) Color.White.copy(alpha = 0.28f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.26f)
     val trackBg = if (monochrome) Color.Transparent else MaterialTheme.colorScheme.background.copy(alpha = 0.45f)
+
+    val display = remember { FloatArray(32) }
+    val peaks = remember { FloatArray(32) }
+    val peakHold = remember { FloatArray(32) }
+    val peakVel = remember { FloatArray(32) }
+    val fillPath = remember { androidx.compose.ui.graphics.Path() }
+    val frameTick = remember { mutableStateOf(0L) }
+
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        var lastNanos = 0L
+        while (true) {
+            androidx.compose.runtime.withFrameNanos { now ->
+                val dt = if (lastNanos == 0L) 0.016f else ((now - lastNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                lastNanos = now
+                val target = bandsState.value
+                val n = minOf(display.size, target.size)
+                val attackK = 1f - kotlin.math.exp(-26f * dt)
+                val releaseK = 1f - kotlin.math.exp(-9f * dt)
+                for (i in 0 until n) {
+                    val t = target[i].coerceIn(0f, 1f)
+                    val cur = display[i]
+                    val next = cur + (t - cur) * (if (t > cur) attackK else releaseK)
+                    display[i] = next
+                    if (next >= peaks[i]) {
+                        peaks[i] = next
+                        peakHold[i] = 0.16f
+                        peakVel[i] = 0f
+                    } else if (peakHold[i] > 0f) {
+                        peakHold[i] = (peakHold[i] - dt).coerceAtLeast(0f)
+                    } else {
+                        peakVel[i] += 1.6f * dt
+                        peaks[i] = (peaks[i] - peakVel[i] * dt).coerceAtLeast(next)
+                    }
+                }
+                frameTick.value = now
+            }
+        }
+    }
 
     Box(
         modifier = modifier
@@ -498,22 +536,53 @@ fun LiveSpectrumCard(
             .padding(horizontal = if (monochrome) 0.dp else 10.dp, vertical = if (monochrome) 0.dp else 10.dp),
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val bands = bandsState.value
-            val count = bands.size.coerceAtLeast(1)
-            val gap = (size.width / count) * 0.32f
+            @Suppress("UNUSED_VARIABLE")
+            val tick = frameTick.value
+            val count = display.size
+            val gap = (size.width / count) * 0.34f
             val barW = ((size.width - gap * (count - 1)) / count).coerceAtLeast(2f)
             val radius = CornerRadius(barW / 2f, barW / 2f)
             val activeBrush = Brush.verticalGradient(
-                colors = listOf(accent.copy(alpha = 0.92f), accent.copy(alpha = 0.44f)),
+                colors = listOf(accent.copy(alpha = 0.95f), accent.copy(alpha = 0.42f)),
                 startY = 0f,
                 endY = size.height,
             )
+
+            // Soft area wave behind bars
+            fillPath.reset()
+            var prevX = 0f
+            var prevY = size.height
             for (i in 0 until count) {
-                val mag = bands[i].coerceIn(0f, 1f)
+                val cx = i * (barW + gap) + barW * 0.5f
+                val y = size.height - (display[i] * size.height).coerceAtLeast(barW * 0.5f)
+                if (i == 0) {
+                    fillPath.moveTo(cx, size.height)
+                    fillPath.lineTo(cx, y)
+                } else {
+                    val midX = (prevX + cx) * 0.5f
+                    fillPath.quadraticTo(prevX, prevY, midX, (prevY + y) * 0.5f)
+                    if (i == count - 1) fillPath.lineTo(cx, y)
+                }
+                prevX = cx
+                prevY = y
+            }
+            fillPath.lineTo(prevX, size.height)
+            fillPath.close()
+            drawPath(
+                path = fillPath,
+                brush = Brush.verticalGradient(
+                    colors = listOf(accent.copy(alpha = 0.18f), Color.Transparent),
+                    startY = 0f,
+                    endY = size.height,
+                ),
+            )
+
+            for (i in 0 until count) {
+                val mag = display[i].coerceIn(0f, 1f)
                 val barH = (mag * size.height).coerceAtLeast(barW)
                 val x = i * (barW + gap)
                 val y = size.height - barH
-                if (mag > 0.04f) {
+                if (mag > 0.03f) {
                     drawRoundRect(
                         brush = activeBrush,
                         topLeft = Offset(x, y),
@@ -525,6 +594,16 @@ fun LiveSpectrumCard(
                         color = secondary,
                         topLeft = Offset(x, y),
                         size = Size(barW, barH),
+                        cornerRadius = radius,
+                    )
+                }
+                val p = peaks[i]
+                if (p > 0.08f) {
+                    val peakY = (size.height - p * size.height - barW * 0.7f).coerceAtLeast(0f)
+                    drawRoundRect(
+                        color = accent.copy(alpha = (0.72f * p).coerceIn(0.25f, 0.85f)),
+                        topLeft = Offset(x, peakY),
+                        size = Size(barW, (barW * 0.55f).coerceAtLeast(2f)),
                         cornerRadius = radius,
                     )
                 }

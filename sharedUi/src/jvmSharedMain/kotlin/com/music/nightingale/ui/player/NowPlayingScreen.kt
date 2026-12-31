@@ -4850,61 +4850,158 @@ private fun NowPlayingSpectrumOverlay(
     if (!showSpectrum || reduceAnimation || !isPlaying || spectrumFlow == null) return
 
     val bandsState = spectrumFlow.collectAsStateWithLifecycle()
+    val display = remember { FloatArray(32) }
     val peaks = remember { FloatArray(32) }
+    val peakHold = remember { FloatArray(32) }
+    val peakVel = remember { FloatArray(32) }
+    val wavePath = remember { androidx.compose.ui.graphics.Path() }
+    val ridgePath = remember { androidx.compose.ui.graphics.Path() }
+    val frameTick = remember { mutableStateOf(0L) }
+
+    LaunchedEffect(spectrumFlow) {
+        var lastNanos = 0L
+        while (true) {
+            androidx.compose.runtime.withFrameNanos { now ->
+                val dt = if (lastNanos == 0L) 0.016f else ((now - lastNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                lastNanos = now
+                val target = bandsState.value
+                val n = minOf(display.size, target.size)
+                val attackK = 1f - kotlin.math.exp(-26f * dt)
+                val releaseK = 1f - kotlin.math.exp(-8.5f * dt)
+                for (i in 0 until n) {
+                    val t = target[i].coerceIn(0f, 1f)
+                    val cur = display[i]
+                    val next = cur + (t - cur) * (if (t > cur) attackK else releaseK)
+                    display[i] = next
+                    if (next >= peaks[i]) {
+                        peaks[i] = next
+                        peakHold[i] = 0.16f
+                        peakVel[i] = 0f
+                    } else if (peakHold[i] > 0f) {
+                        peakHold[i] = (peakHold[i] - dt).coerceAtLeast(0f)
+                    } else {
+                        peakVel[i] += 1.55f * dt
+                        peaks[i] = (peaks[i] - peakVel[i] * dt).coerceAtLeast(next)
+                    }
+                }
+                frameTick.value = now
+            }
+        }
+    }
+
     androidx.compose.foundation.Canvas(
         modifier = modifier,
     ) {
-        val bands = bandsState.value
-        val count = bands.size.coerceAtLeast(1)
+        // Read frameTick strictly inside draw phase so 60/120fps ticks never recompose parents.
+        @Suppress("UNUSED_VARIABLE")
+        val tick = frameTick.value
+        val count = display.size
         val horizPad = 14.dp.toPx()
         val usableW = (size.width - horizPad * 2f).coerceAtLeast(1f)
         val centerY = size.height * 0.56f
         val maxHalfH = (size.height * 0.42f).coerceAtLeast(2f)
-        val gap = (usableW / count) * 0.40f
-        val barW = ((usableW - gap * (count - 1)) / count).coerceIn(1.6f, 4.2f)
+        val gap = (usableW / count) * 0.42f
+        val barW = ((usableW - gap * (count - 1)) / count).coerceIn(1.6f, 3.8f)
         val totalW = count * barW + (count - 1) * gap
         val startX = (size.width - totalW) * 0.5f
         val radius = androidx.compose.ui.geometry.CornerRadius(barW / 2f, barW / 2f)
 
+        // 1) Soft liquid-glass ambient wave envelope behind the bars
+        wavePath.reset()
+        ridgePath.reset()
+        var prevX = 0f
+        var prevTopY = centerY
         for (i in 0 until count) {
-            val rawMag = bands[i].coerceIn(0f, 1f)
-            // Cosine edge feathering so the spectrum melts softly into the ambient backdrop
-            val u = if (count > 1) i.toFloat() / (count - 1).toFloat() else 0.5f
-            val edgeFade = kotlin.math.sin(u * kotlin.math.PI).toFloat().coerceIn(0.18f, 1f)
-            val shapedMag = (rawMag * (0.55f + 0.45f * edgeFade)).coerceIn(0f, 1f)
-
-            // Smooth peak-hold cap with gentle gravity decay
-            if (i < peaks.size) {
-                peaks[i] = if (shapedMag >= peaks[i]) {
-                    shapedMag
-                } else {
-                    (peaks[i] - 0.024f).coerceAtLeast(shapedMag)
+            val u = i.toFloat() / (count - 1).toFloat()
+            val edgeFade = kotlin.math.sin(u * kotlin.math.PI).toFloat().coerceIn(0.15f, 1f)
+            val shaped = (display[i] * (0.48f + 0.52f * edgeFade)).coerceIn(0f, 1f)
+            val cx = startX + i * (barW + gap) + barW * 0.5f
+            val topY = centerY - shaped * maxHalfH * 0.92f
+            if (i == 0) {
+                wavePath.moveTo(cx, centerY)
+                wavePath.lineTo(cx, topY)
+                ridgePath.moveTo(cx, topY)
+            } else {
+                val midX = (prevX + cx) * 0.5f
+                wavePath.quadraticTo(prevX, prevTopY, midX, (prevTopY + topY) * 0.5f)
+                ridgePath.quadraticTo(prevX, prevTopY, midX, (prevTopY + topY) * 0.5f)
+                if (i == count - 1) {
+                    wavePath.lineTo(cx, topY)
+                    ridgePath.lineTo(cx, topY)
                 }
             }
+            prevX = cx
+            prevTopY = topY
+        }
+        // Mirror lower half softly for the liquid glow body
+        for (i in count - 1 downTo 0) {
+            val u = i.toFloat() / (count - 1).toFloat()
+            val edgeFade = kotlin.math.sin(u * kotlin.math.PI).toFloat().coerceIn(0.15f, 1f)
+            val shaped = (display[i] * (0.48f + 0.52f * edgeFade)).coerceIn(0f, 1f)
+            val cx = startX + i * (barW + gap) + barW * 0.5f
+            val botY = centerY + shaped * maxHalfH * 0.58f
+            wavePath.lineTo(cx, botY)
+        }
+        wavePath.close()
 
-            val halfH = (shapedMag * maxHalfH).coerceAtLeast(barW * 0.55f)
-            val barH = halfH * 2f
+        drawPath(
+            path = wavePath,
+            brush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.14f),
+                    Color.White.copy(alpha = 0.07f),
+                    Color.Transparent,
+                ),
+                startY = centerY - maxHalfH,
+                endY = centerY + maxHalfH * 0.7f,
+            ),
+        )
+        drawPath(
+            path = ridgePath,
+            brush = androidx.compose.ui.graphics.Brush.horizontalGradient(
+                colors = listOf(
+                    Color.Transparent,
+                    Color.White.copy(alpha = 0.28f),
+                    Color.White.copy(alpha = 0.34f),
+                    Color.White.copy(alpha = 0.28f),
+                    Color.Transparent,
+                ),
+            ),
+            style = androidx.compose.ui.graphics.drawscope.Stroke(
+                width = 1.1.dp.toPx(),
+                cap = androidx.compose.ui.graphics.StrokeCap.Round,
+            ),
+        )
+
+        // 2) Luminous mirrored capsule bars + gravity-hovering peak pearls
+        for (i in 0 until count) {
+            val u = i.toFloat() / (count - 1).toFloat()
+            val edgeFade = kotlin.math.sin(u * kotlin.math.PI).toFloat().coerceIn(0.16f, 1f)
+            val shapedMag = (display[i] * (0.52f + 0.48f * edgeFade)).coerceIn(0f, 1f)
+            val shapedPeak = (peaks[i] * (0.52f + 0.48f * edgeFade)).coerceIn(0f, 1f)
+
+            val upperH = (shapedMag * maxHalfH).coerceAtLeast(barW * 0.55f)
+            val lowerH = (shapedMag * maxHalfH * 0.62f).coerceAtLeast(barW * 0.45f)
+            val barH = upperH + lowerH
             val x = startX + i * (barW + gap)
-            val topY = centerY - halfH
+            val topY = centerY - upperH
+            val baseAlpha = (0.16f + shapedMag * 0.64f) * edgeFade
 
-            val baseAlpha = (0.14f + shapedMag * 0.58f) * edgeFade
-            if (shapedMag > 0.06f) {
-                // Soft ambient halo behind active bar
+            if (shapedMag > 0.10f) {
                 drawRoundRect(
-                    color = Color.White.copy(alpha = (baseAlpha * 0.24f).coerceAtMost(0.20f)),
-                    topLeft = Offset(x - barW * 0.45f, topY - barW * 0.45f),
-                    size = Size(barW * 1.9f, barH + barW * 0.9f),
+                    color = Color.White.copy(alpha = (baseAlpha * 0.22f).coerceAtMost(0.18f)),
+                    topLeft = Offset(x - barW * 0.42f, topY - barW * 0.35f),
+                    size = Size(barW * 1.84f, barH + barW * 0.7f),
                     cornerRadius = androidx.compose.ui.geometry.CornerRadius(barW, barW),
                 )
             }
 
-            // Center-symmetric luminous bar with soft vertical fade at tips
             drawRoundRect(
                 brush = androidx.compose.ui.graphics.Brush.verticalGradient(
                     colors = listOf(
-                        Color.White.copy(alpha = (baseAlpha * 0.55f).coerceIn(0f, 0.85f)),
-                        Color.White.copy(alpha = (baseAlpha * 0.95f).coerceIn(0f, 0.92f)),
-                        Color.White.copy(alpha = (baseAlpha * 0.35f).coerceIn(0f, 0.70f)),
+                        Color.White.copy(alpha = (baseAlpha * 0.72f).coerceIn(0f, 0.88f)),
+                        Color.White.copy(alpha = (baseAlpha * 0.98f).coerceIn(0f, 0.95f)),
+                        Color.White.copy(alpha = (baseAlpha * 0.24f).coerceIn(0f, 0.55f)),
                     ),
                     startY = topY,
                     endY = topY + barH,
@@ -4914,13 +5011,12 @@ private fun NowPlayingSpectrumOverlay(
                 cornerRadius = radius,
             )
 
-            // Delicate floating peak dot above upper crest
-            if (i < peaks.size && peaks[i] > 0.14f) {
-                val peakY = centerY - (peaks[i] * maxHalfH) - barW * 0.85f
+            if (shapedPeak > 0.12f) {
+                val peakY = centerY - (shapedPeak * maxHalfH) - barW * 0.95f
                 if (peakY >= 0f) {
                     drawCircle(
-                        color = Color.White.copy(alpha = (0.42f * edgeFade * peaks[i]).coerceIn(0f, 0.55f)),
-                        radius = barW * 0.42f,
+                        color = Color.White.copy(alpha = (0.48f * edgeFade * shapedPeak).coerceIn(0f, 0.65f)),
+                        radius = barW * 0.44f,
                         center = Offset(x + barW * 0.5f, peakY),
                     )
                 }
