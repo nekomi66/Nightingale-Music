@@ -92,6 +92,7 @@ class MediaWidgetPill : AppWidgetProvider() {
             val resources = context.resources
             val discPx = resources.getDimensionPixelSize(R.dimen.widget_pill_art)
             val heightPx = resources.getDimensionPixelSize(R.dimen.widget_pill_height)
+            val deadlineMs = android.os.SystemClock.elapsedRealtime() + RENDER_TIMEOUT_MS
             for (id in ids) {
                 val widthPx = widthPx(context, manager, id)
                 val cachedDisc = key?.let { MediaWidgetArt.peekCircle(it, discPx) }
@@ -101,7 +102,9 @@ class MediaWidgetPill : AppWidgetProvider() {
                     // RemoteViews replaces the whole tree. See MediaWidget.render.
                     manager.push(id, views(context, snapshot, cachedDisc ?: lastDisc, cachedBody ?: lastBody[id]))
                 }
-                val drawn = withTimeoutOrNull(RENDER_TIMEOUT_MS) {
+                val remainingMs = (deadlineMs - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                if (remainingMs == 0L && (cachedDisc == null || cachedBody == null)) break
+                val drawn = withTimeoutOrNull(remainingMs.coerceAtLeast(1L)) {
                     val disc = cachedDisc ?: key?.let {
                         MediaWidgetArt.circle(context, snapshot.artworkUrl, discPx, it)
                     }

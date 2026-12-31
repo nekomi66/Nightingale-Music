@@ -1495,7 +1495,7 @@ object AudioCache {
                     // with zero buffering gap.
                     val chosen = StreamChoice.of(next.mediaId)
                     if (index == 0 && chosen != null) {
-                        val uri = Uri.parse("nightingale://watch?v=${next.mediaId}")
+                        val uri = Uri.parse(SourceRegistry.trackUri(key.first, key.second))
                         val cacheKey = cacheKeyOf(uri)
                         val bytes30s = preloadBytesFor30Seconds(chosen)
                         runCatching { fetch(cacheKey, uri, 0, bytes30s) }

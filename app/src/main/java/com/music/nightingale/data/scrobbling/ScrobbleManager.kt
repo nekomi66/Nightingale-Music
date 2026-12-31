@@ -63,6 +63,8 @@ class ScrobbleManager(
         durationMs: Long? = null,
     ) {
         scrobbleJob?.cancel()
+        scrobbleRemainingMillis = 0L
+        scrobbleTimerStartedAt = 0L
         val resolvedDurationSeconds = durationMs?.toInt()?.div(1000)
             ?: song.durationText?.let { parseDurationSeconds(it) }
             ?: return
@@ -73,6 +75,7 @@ class ScrobbleManager(
         scrobbleRemainingMillis = min(thresholdMs, scrobbleDelaySeconds * 1000L)
 
         if (scrobbleRemainingMillis <= 0) {
+            scrobbleRemainingMillis = 0L
             scrobbleSong(song, resolvedDurationSeconds)
             return
         }
@@ -80,6 +83,8 @@ class ScrobbleManager(
         scrobbleJob =
             scope.launch {
                 delay(scrobbleRemainingMillis)
+                scrobbleRemainingMillis = 0L
+                scrobbleTimerStartedAt = 0L
                 scrobbleSong(song, resolvedDurationSeconds)
                 scrobbleJob = null
             }
@@ -102,6 +107,8 @@ class ScrobbleManager(
         scrobbleJob =
             scope.launch {
                 delay(scrobbleRemainingMillis)
+                scrobbleRemainingMillis = 0L
+                scrobbleTimerStartedAt = 0L
                 val durationSeconds = song.durationText?.let { parseDurationSeconds(it) } ?: 0
                 scrobbleSong(song, durationSeconds)
                 scrobbleJob = null
@@ -111,7 +118,8 @@ class ScrobbleManager(
     private fun stopScrobbleTimer() {
         scrobbleJob?.cancel()
         scrobbleJob = null
-        scrobbleRemainingMillis = 0
+        scrobbleRemainingMillis = 0L
+        scrobbleTimerStartedAt = 0L
     }
 
     private fun scrobbleSong(song: Song, durationSeconds: Int) {

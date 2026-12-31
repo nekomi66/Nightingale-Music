@@ -295,35 +295,36 @@ internal object QuickJsExecutor {
     // ── Call ─────────────────────────────────────────────────────────────
 
     suspend fun callExport(moduleId: String, functionName: String, args: List<String>): Result<String> {
-        val pool = synchronized(engineLock) { pools[moduleId] }
-            ?: return Result.failure(IllegalStateException("Module $moduleId is not loaded"))
+        val pool = synchronized(engineLock) {
+            pools[moduleId]?.also { it.inUse.incrementAndGet() }
+        } ?: return Result.failure(IllegalStateException("Module $moduleId is not loaded"))
 
         TrackLog.d(TAG, "QuickJsExecutor.callExport($moduleId, $functionName) args=$args")
-        return withContext(Dispatchers.Default) {
-            val qjs = try {
-                acquire(moduleId, pool)
-            } catch (e: Throwable) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                return@withContext Result.failure(e)
-            }
-            // Marked busy for as long as the engine is out, so eviction can
-            // see that this module is not a candidate for closing.
-            pool.inUse.incrementAndGet()
-            val cancellation = kotlinx.coroutines.currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-                if (cause is kotlinx.coroutines.CancellationException) {
-                    runCatching { qjs.interruptEvaluation() }
+        return try {
+            withContext(Dispatchers.Default) {
+                val qjs = try {
+                    acquire(moduleId, pool)
+                } catch (e: Throwable) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    return@withContext Result.failure(e)
+                }
+                val cancellation = kotlinx.coroutines.currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                    if (cause is kotlinx.coroutines.CancellationException) {
+                        runCatching { qjs.interruptEvaluation() }
+                    }
+                }
+                try {
+                    callOn(qjs, moduleId, functionName, args)
+                } finally {
+                    cancellation?.dispose()
+                    // Back into circulation on every path, including a throw: an
+                    // engine that is never returned is a slot the pool can never
+                    // hand out again, and three of those would deadlock the module.
+                    pool.free.trySend(qjs)
                 }
             }
-            try {
-                callOn(qjs, moduleId, functionName, args)
-            } finally {
-                cancellation?.dispose()
-                pool.inUse.decrementAndGet()
-                // Back into circulation on every path, including a throw: an
-                // engine that is never returned is a slot the pool can never
-                // hand out again, and three of those would deadlock the module.
-                pool.free.trySend(qjs)
-            }
+        } finally {
+            pool.inUse.decrementAndGet()
         }
     }
 

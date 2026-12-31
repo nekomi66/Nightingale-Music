@@ -372,6 +372,8 @@ import com.music.nightingale.ui.screens.MoodGenrePlaylistsScreen
 import com.music.nightingale.ui.screens.SearchScreen
 import com.music.nightingale.data.settings.SongSort
 import com.music.nightingale.ui.onboarding.LegalDisclaimerDialog
+import com.music.nightingale.ui.onboarding.NewYearNoticeDialog
+import com.music.nightingale.ui.onboarding.NewYearNoticeGate
 import com.music.nightingale.ui.onboarding.OnboardingScreen
 import com.music.nightingale.ui.replay.ReplayScreen
 import com.music.nightingale.ui.replay.cards
@@ -840,6 +842,7 @@ private fun NightingaleApp(
     // dark artwork either way. So is the welcome, drawn over all of it.
     val legalDisclaimerAccepted by AppSettings.legalDisclaimerAccepted.collectAsStateWithLifecycle()
     val onboardingComplete by AppSettings.onboardingComplete.collectAsStateWithLifecycle()
+    var showNewYearNotice by remember { mutableStateOf(NewYearNoticeGate.shouldShow(context)) }
     // Held through the slide away as well, so the glyphs don't turn dark over
     // the mesh while it is still on its way off the screen.
     val onboardingShown = remember { MutableTransitionState(!onboardingComplete) }
@@ -5777,6 +5780,16 @@ private fun NightingaleApp(
                 onAccept = AppSettings::acceptLegalDisclaimer,
                 onDecline = {
                     (context as? android.app.Activity)?.finishAffinity()
+                },
+            )
+        }
+
+        // ---- Time-limited 2027 New Year announcement (2026-12-31 ~ 2027-01-07 UTC+8) ----
+        if (legalDisclaimerAccepted && onboardingComplete && showNewYearNotice) {
+            NewYearNoticeDialog(
+                onDismiss = {
+                    NewYearNoticeGate.markSeen(context)
+                    showNewYearNotice = false
                 },
             )
         }

@@ -53,17 +53,27 @@ class LoopMixRenderer(val sampleRate: Int) : AutoCloseable {
     /** The earliest mix frame anything renders at; negative, before t0. */
     fun firstFrame(): Long = nativeFirstFrame(handle)
 
+    private val handleLock = Any()
+
     /** Renders [frames] stereo frames from mix frame [frame] into [interleaved] at frame [offset]. */
-    fun render(frame: Long, interleaved: FloatArray, offset: Int, frames: Int) =
-        nativeRender(handle, frame, interleaved, offset, frames)
+    fun render(frame: Long, interleaved: FloatArray, offset: Int, frames: Int) = synchronized(handleLock) {
+        val h = handle
+        if (h != 0L) nativeRender(h, frame, interleaved, offset, frames)
+    }
 
     /** Fade [index] out over 25 ms once it plays track second [trackSeconds] after its release. */
-    fun setFadeOut(index: Int, trackSeconds: Double) = nativeSetFadeOut(handle, index, trackSeconds)
+    fun setFadeOut(index: Int, trackSeconds: Double) = synchronized(handleLock) {
+        val h = handle
+        if (h != 0L) nativeSetFadeOut(h, index, trackSeconds)
+    }
 
     /** Track seconds [index] played at the end of the last rendered block. */
-    fun heard(index: Int): Double = nativeHeard(handle, index)
+    fun heard(index: Int): Double = synchronized(handleLock) {
+        val h = handle
+        if (h != 0L) nativeHeard(h, index) else 0.0
+    }
 
-    override fun close() {
+    override fun close() = synchronized(handleLock) {
         val h = handle
         handle = 0L
         if (h != 0L) nativeDestroy(h)

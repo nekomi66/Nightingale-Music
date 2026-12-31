@@ -383,29 +383,36 @@ class DesktopAudioEngine(
 
                 val input = process.inputStream
                 val buf = ByteArray(4096)
+                var pending = 0
                 var totalBytesWritten = 0L
                 var firstChunk = true
                 var lastEmit = 0L
+                val knownDurationMs = _durationMs.value
 
                 while (isActive && token == playbackToken) {
                     if (paused) {
+                        if (firstChunk && _isBuffering.value) {
+                            _isBuffering.value = false
+                        }
                         Thread.sleep(25L)
                         continue
                     }
-                    val read = input.read(buf)
+                    val read = input.read(buf, pending, buf.size - pending)
                     if (read <= 0) break
                     if (firstChunk) {
                         firstChunk = false
                         _isBuffering.value = false
                         _isPlaying.value = true
                     }
-                    val vol = _volume.value
-                    if (vol < 0.999f) {
-                        scalePcm16Le(buf, read, vol)
-                    }
-                    // Ensure multiple of frame size (4 bytes)
-                    val aligned = read - (read % 4)
+                    val total = pending + read
+                    // Ensure multiple of frame size (4 bytes) and carry trailing bytes to next read
+                    val aligned = total - (total % 4)
+                    val leftover = total - aligned
                     if (aligned > 0) {
+                        val vol = _volume.value
+                        if (vol < 0.999f) {
+                            scalePcm16Le(buf, aligned, vol)
+                        }
                         line.write(buf, 0, aligned)
                         totalBytesWritten += aligned
                         val elapsedMs = startMs + (totalBytesWritten * 1000L) / (44100L * 4L)
@@ -413,17 +420,21 @@ class DesktopAudioEngine(
                         if (now - lastEmit >= 50L) {
                             lastEmit = now
                             _positionMs.value = elapsedMs
-                            if (_durationMs.value < elapsedMs + 500L && _durationMs.value == 0L) {
+                            if (knownDurationMs <= 0L && _durationMs.value < elapsedMs + 500L) {
                                 _durationMs.value = elapsedMs + 1000L
                             }
                         }
                     }
+                    if (leftover > 0) {
+                        System.arraycopy(buf, aligned, buf, 0, leftover)
+                    }
+                    pending = leftover
                 }
 
                 if (token == playbackToken && !firstChunk) {
                     line.drain()
                     val finalMs = startMs + (totalBytesWritten * 1000L) / (44100L * 4L)
-                    if (_durationMs.value <= 0L) _durationMs.value = finalMs
+                    if (knownDurationMs <= 0L || _durationMs.value <= 0L) _durationMs.value = finalMs
                     _positionMs.value = _durationMs.value
                     next(fromAutoEnd = true)
                 } else if (token == playbackToken && firstChunk) {

@@ -354,20 +354,36 @@ int decodePacket(AVCodecContext* context, AVPacket* packet,
       return transformError(result);
     }
 
-    // Convert to the requested output format.
-    AVSampleFormat sampleFormat = context->sample_fmt;
-    int channelCount = context->ch_layout.nb_channels;
+    // Convert to the requested output format using the frame's own layout/format.
+    AVSampleFormat sampleFormat = frame->format >= 0
+        ? static_cast<AVSampleFormat>(frame->format)
+        : context->sample_fmt;
+    int channelCount = frame->ch_layout.nb_channels > 0
+        ? frame->ch_layout.nb_channels
+        : context->ch_layout.nb_channels;
     int sampleCount = frame->nb_samples;
     int outSampleSize = av_get_bytes_per_sample(context->request_sample_fmt);
-    int bufferOutSize = outSampleSize * channelCount * sampleCount;
-    if (outSize + bufferOutSize > outputSize) {
+    if (sampleCount <= 0 || channelCount <= 0 || outSampleSize <= 0) {
+      av_frame_free(&frame);
+      continue;
+    }
+    int64_t bufferOutSize64 =
+        static_cast<int64_t>(outSampleSize) * channelCount * sampleCount;
+    int64_t totalOutSize64 = static_cast<int64_t>(outSize) + bufferOutSize64;
+    if (bufferOutSize64 <= 0 || totalOutSize64 > INT32_MAX) {
+      LOGE("Decoded frame output size overflow.");
+      av_frame_free(&frame);
+      return AUDIO_DECODER_ERROR_INVALID_DATA;
+    }
+    int bufferOutSize = static_cast<int>(bufferOutSize64);
+    if (static_cast<int>(totalOutSize64) > outputSize) {
       LOGD(
           "Output buffer size (%d) too small for output data (%d), "
           "reallocating buffer.",
-          outputSize, outSize + bufferOutSize);
+          outputSize, static_cast<int>(totalOutSize64));
       // growBuffer keeps what was already written but hands back the start
       // of the buffer, so the write position has to be re-applied.
-      outputSize = outSize + bufferOutSize;
+      outputSize = static_cast<int>(totalOutSize64);
       uint8_t* grown = growBuffer(outputSize);
       if (!grown) {
         LOGE("Failed to reallocate output buffer.");
@@ -438,6 +454,14 @@ bool convertFrame(const AVFrame* frame, AVSampleFormat inputFormat,
     return false;
   }
   const int samples = frame->nb_samples;
+  if (samples <= 0 || channelCount <= 0) return false;
+  if (!planar && !frame->data[0]) return false;
+  if (planar) {
+    if (!frame->extended_data) return false;
+    for (int c = 0; c < channelCount; c++) {
+      if (!frame->extended_data[c]) return false;
+    }
+  }
   // Already exactly what was asked for: a straight copy, which is also what
   // keeps a 16-bit source bit-exact on the 16-bit path.
   if (!planar && packed == outputFormat) {

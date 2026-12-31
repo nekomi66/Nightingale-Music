@@ -82,12 +82,13 @@ internal class UpdateDns(
     )
 
     private val cache = ConcurrentHashMap<String, CacheEntry>()
-    private val resolveLock = Any()
+    private val hostLocks = ConcurrentHashMap<String, Any>()
 
     override fun lookup(hostname: String): List<InetAddress> {
         val now = clock()
         cached(hostname, now)?.let { return it }
-        synchronized(resolveLock) {
+        val hostLock = hostLocks.computeIfAbsent(hostname.lowercase()) { Any() }
+        synchronized(hostLock) {
             val again = clock()
             cached(hostname, again)?.let { return it }
             val addresses = resolveViaProviders(hostname).ifEmpty { resolveSystem(hostname) }

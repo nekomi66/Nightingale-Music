@@ -378,6 +378,7 @@ object WebDavClient {
     ) : RequestBody() {
         override fun contentType(): MediaType? = mime
         override fun contentLength(): Long = length
+        override fun isOneShot(): Boolean = true
 
         override fun writeTo(sink: BufferedSink) {
             var written = 0L

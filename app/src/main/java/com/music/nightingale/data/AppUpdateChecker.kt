@@ -408,32 +408,17 @@ object AppUpdateChecker {
             if (probed.isNotEmpty()) {
                 probed
             } else {
-                buildList {
-                    cloudflareMirrorUrl(originalUrl)?.let { cfUrl ->
-                        add(
-                            DownloadRoute(
-                                label = "Cloudflare 边缘加速",
-                                url = cfUrl,
-                                supportsRange = false,
-                                totalBytes = knownSize,
-                                latencyMs = 0L,
-                                maxThreads = CLOUDFLARE_DOWNLOAD_THREADS,
-                                priority = 0,
-                            ),
-                        )
-                    }
-                    add(
-                        DownloadRoute(
-                            label = "GitHub 直连",
-                            url = originalUrl,
-                            supportsRange = false,
-                            totalBytes = knownSize,
-                            latencyMs = 0L,
-                            maxThreads = GITHUB_DOWNLOAD_THREADS,
-                            priority = 1,
-                        ),
+                candidates.map { candidate ->
+                    DownloadRoute(
+                        label = candidate.label,
+                        url = candidate.url,
+                        supportsRange = false,
+                        totalBytes = knownSize,
+                        latencyMs = 0L,
+                        maxThreads = candidate.maxThreads,
+                        priority = candidate.priority,
                     )
-                }
+                }.sortedBy { it.priority }
             }
         }
 

@@ -179,7 +179,7 @@ object WebDavUploads {
      * because a missing cover must never fail an upload.
      */
     private suspend fun prepareUpload(context: Context, song: Song, ext: String): Sendable {
-        val direct = { source: UploadSource -> Sendable(source) {} }
+        val direct = { source: UploadSource -> Sendable(source) { runCatching { source.stream.close() } } }
         val original = openSource(context, song) ?: throw WebDavException("Could not read this file")
         if (!com.music.nightingale.download.MediaTagger.carriesTags(ext)) return direct(original)
         if (hasEmbeddedPicture(context, song)) return direct(original)
@@ -189,8 +189,10 @@ object WebDavUploads {
         }.getOrNull() ?: return direct(original)
         // Staging consumes the original stream, so a failure here re-opens
         // rather than re-sending a spent one.
+        var tempFile: File? = null
         val staged = runCatching {
             val tmp = File.createTempFile("webdav-upload", ".tmp", context.cacheDir)
+            tempFile = tmp
             original.stream.use { input -> tmp.outputStream().use { input.copyTo(it) } }
             com.music.nightingale.download.MediaTagger.embed(
                 context,
@@ -200,6 +202,9 @@ object WebDavUploads {
                 artwork = artwork,
             )
             tmp
+        }.onFailure {
+            runCatching { original.stream.close() }
+            runCatching { tempFile?.delete() }
         }.getOrNull() ?: return direct(openSource(context, song) ?: throw WebDavException("Could not read this file"))
         val stream = runCatching { staged.inputStream() }.getOrNull()
             ?: run { staged.delete(); return direct(openSource(context, song) ?: throw WebDavException("Could not read this file")) }

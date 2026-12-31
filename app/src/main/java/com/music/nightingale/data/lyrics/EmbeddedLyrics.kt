@@ -194,10 +194,10 @@ object EmbeddedLyrics {
             } else if (declared == 0L) {
                 size = (bytes.size - pos).toLong()
             }
-            if (size < headerLen || size > Int.MAX_VALUE) return null
-            val end = (pos + size).toInt().coerceAtMost(bytes.size)
+            if (size < headerLen || size > bytes.size - pos) return null
+            val end = (pos.toLong() + size).coerceAtMost(bytes.size.toLong()).toInt()
             if (String(bytes, pos + 4, 4, Charsets.ISO_8859_1) == type) return pos until end
-            pos += size.toInt()
+            pos = end
         }
         return null
     }
@@ -233,12 +233,14 @@ object EmbeddedLyrics {
     private fun dataText(bytes: ByteArray, dataAt: Int, endExclusive: Int): String? {
         val start = dataAt - 4
         if (start < 0 || dataAt + 12 > endExclusive) return null
-        val size = readU32(bytes, start).toInt()
-        if (size <= 16 || start + size > endExclusive) return null
+        val size = readU32(bytes, start)
+        if (size <= 16L || start.toLong() + size > endExclusive.toLong()) return null
         // Type indicator 1 is UTF-8 text; a cover's 13/14 is the other thing a
         // `data` box holds, and decoding a JPEG as a string is not a lyric.
-        if (readU32(bytes, dataAt + 4).toInt() != 1) return null
-        return String(bytes, dataAt + 12, start + size - (dataAt + 12), Charsets.UTF_8)
+        if (readU32(bytes, dataAt + 4) != 1L) return null
+        val len = (start.toLong() + size - (dataAt + 12).toLong()).toInt()
+        if (len <= 0) return null
+        return String(bytes, dataAt + 12, len, Charsets.UTF_8)
     }
 
     // ---- FLAC ---------------------------------------------------------------
@@ -270,19 +272,21 @@ object EmbeddedLyrics {
     private fun vorbisComment(bytes: ByteArray, start: Int, end: Int): String? {
         var pos = start
         fun u32(): Int? {
-            if (pos + 4 > end) return null
+            if (pos < start || pos + 4 > end) return null
             val v = (bytes[pos].toInt() and 0xFF) or ((bytes[pos + 1].toInt() and 0xFF) shl 8) or
                 ((bytes[pos + 2].toInt() and 0xFF) shl 16) or ((bytes[pos + 3].toInt() and 0xFF) shl 24)
             pos += 4
             return v
         }
         val vendor = u32() ?: return null
+        if (vendor < 0 || vendor > end - pos) return null
         pos += vendor
         val count = u32() ?: return null
+        if (count < 0) return null
         var plain: String? = null
         repeat(count.coerceAtMost(4_096)) {
             val length = u32() ?: return plain
-            if (length < 0 || pos + length > end) return plain
+            if (length < 0 || length > end - pos) return plain
             val entry = String(bytes, pos, length, Charsets.UTF_8)
             pos += length
             val name = entry.substringBefore('=').uppercase()

@@ -82,7 +82,7 @@ object SmbConfig {
         val segments = streamUrl.removePrefix("smb://").split('/').filter { it.isNotBlank() }
         if (segments.size < 3) return null
         if (!segments[1].equals(share.trim().trim('/'), ignoreCase = true)) return null
-        val path = segments.drop(2).joinToString("/").substringBefore('?').substringBefore('#')
+        val path = segments.drop(2).joinToString("/")
         return path.takeIf { it.isNotBlank() }
     }
 

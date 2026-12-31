@@ -8,17 +8,27 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
+import com.music.nightingale.data.Http
 import com.music.nightingale.data.model.Song
-import com.music.nightingale.playback.AudioCache
+import com.music.nightingale.data.model.durationMillis
+import com.music.nightingale.data.sources.SourceRegistry
+import com.music.nightingale.data.sources.SourceResolver
+import com.music.nightingale.data.sources.TrackMatcher
+import com.music.nightingale.download.Downloads
+import com.music.nightingale.playback.StreamChoice
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import java.io.IOException
 
 /**
  * The year story's soundtrack: one short clip per card, each from its song's
@@ -29,9 +39,7 @@ import kotlinx.coroutines.launch
  * The clips must leave no trace. Through the main player they would land in the
  * queue and the history, count towards next year's Replay, scrobble, start
  * Automix analysing them and put each one in the notification. So the clips are
- * read straight off the same cache the lyrics share video cuts its audio from
- * ([AudioCache.opusShareSource]) into two players of their own that nothing else
- * knows about.
+ * played through two isolated players of their own that nothing else knows about.
  *
  * ## Why two players
  *
@@ -84,22 +92,57 @@ class YearClipPlayer(private val context: Context, private val scope: CoroutineS
     }
 
     /**
-     * [song]'s audio from [startMs], or null when there is none to read: a row
-     * from an addon has no YouTube recording to cut from, and the cache can't
-     * open anything before the player service has set it up.
+     * [song]'s audio from [startMs], supporting local files, downloaded tracks,
+     * and all domestic multi-source online tracks (NetEase, Kugou, Kuwo, Soda,
+     * Bilibili, Subsonic, Addons) via [SourceResolver].
      */
     fun clipFor(song: Song, startMs: Long): Clip? {
         val id = song.videoId
         val key = "$id@$startMs"
-        if (id.startsWith("content://") || id.startsWith("file://")) {
+        val localUriStr = song.localUri
+            ?: id.takeIf { it.startsWith("content://") || it.startsWith("file://") }
+            ?: Downloads.verifiedSavedUri(id)
+        if (!localUriStr.isNullOrBlank()) {
             return Clip(key, startMs) {
-                DefaultMediaSourceFactory(context).createMediaSource(MediaItem.fromUri(Uri.parse(id)))
+                DefaultMediaSourceFactory(context).createMediaSource(MediaItem.fromUri(Uri.parse(localUriStr)))
             }
         }
-        if (!BestParts.isYouTubeId(id)) return null
-        val (factory, uri) = AudioCache.opusShareSource(id) ?: return null
+        val parsed = SourceRegistry.parseTrackKey(id)
+        val target = TrackMatcher.Target(
+            title = song.title,
+            artist = song.artist,
+            durationSec = (song.durationMillis() / 1000L).toInt().takeIf { it > 0 },
+        )
+        val okHttpFactory = OkHttpDataSource.Factory(Http.client)
+        val resolvingFactory = ResolvingDataSource.Factory(okHttpFactory) { dataSpec ->
+            val stream = StreamChoice.of(id) ?: runBlocking(Dispatchers.IO) {
+                val direct = if (parsed != null) {
+                    SourceResolver.resolve(
+                        configId = parsed.first,
+                        trackId = parsed.second,
+                        target = target,
+                    )
+                } else {
+                    val firstCfg = SourceRegistry.activeForPlayback().firstOrNull()?.configId
+                    if (firstCfg != null) {
+                        SourceResolver.resolve(
+                            configId = firstCfg,
+                            trackId = "",
+                            target = target,
+                        )
+                    } else null
+                }
+                direct?.also { StreamChoice.rememberIfAbsent(id, it, substituted = false) }
+            } ?: throw IOException("No stream available for Year in Review clip: $id")
+            dataSpec.buildUpon()
+                .setUri(Uri.parse(stream.url))
+                .setHttpRequestHeaders(stream.headers)
+                .build()
+        }
+        val placeholderUri = parsed?.let { Uri.parse(SourceRegistry.trackUri(it.first, it.second)) }
+            ?: Uri.parse("nightingale://replay?v=${Uri.encode(id)}")
         return Clip(key, startMs) {
-            DefaultMediaSourceFactory(factory).createMediaSource(MediaItem.fromUri(uri))
+            DefaultMediaSourceFactory(resolvingFactory).createMediaSource(MediaItem.fromUri(placeholderUri))
         }
     }
 

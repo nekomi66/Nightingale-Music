@@ -117,6 +117,17 @@ class NightingaleApplication : Application(), SingletonImageLoader.Factory, Conf
         // share one keystore master key and a first launch must not have two
         // threads racing to create it. Joined before onCreate returns, so
         // nothing that runs after startup can see any of them half open.
+        // Migration-safe: an old single cookie becomes the first encrypted
+        // session, while newer installs restore the profile the listener chose.
+        // Initialized before backgroundInit so AutoCheckInManager.runIfDue()
+        // always observes the persisted legalDisclaimerAccepted state.
+        val restoredSession = authStore.activeSession
+        if (restoredSession != null && authStore.activeAccountId == null) {
+            authStore.select(restoredSession.accountId, restoredSession.activeProfileId)
+        }
+        authStore.cookie = restoredSession?.cookie
+        AppSettings.init(this, authStore)
+
         val backgroundInit = thread(name = "startup-init") {
             com.music.nightingale.data.neri.NeteaseCookieStore.init(this)
             com.music.nightingale.data.neri.BiliCookieStore.init(this)
@@ -153,14 +164,6 @@ class NightingaleApplication : Application(), SingletonImageLoader.Factory, Conf
                 }
             }
         }
-        // Migration-safe: an old single cookie becomes the first encrypted
-        // session, while newer installs restore the profile the listener chose.
-        val restoredSession = authStore.activeSession
-        if (restoredSession != null && authStore.activeAccountId == null) {
-            authStore.select(restoredSession.accountId, restoredSession.activeProfileId)
-        }
-        authStore.cookie = restoredSession?.cookie
-        AppSettings.init(this, authStore)
         // The durable scrobble queue: it has to be open before the first listen
         // can be accepted, and delivery starts from the flush below.
         ScrobbleRetry.install(this)

@@ -955,12 +955,14 @@ class TvMainActivity : AppCompatActivity(), TvPlaybackListener {
     }
 
     private fun openNowPlaying() {
+        mainRow.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
         nowPlayingOverlay.visibility = View.VISIBLE
         npPlayBtn.requestFocus()
     }
 
     private fun closeNowPlaying() {
         nowPlayingOverlay.visibility = View.GONE
+        mainRow.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         miniCard.requestFocus()
     }
 

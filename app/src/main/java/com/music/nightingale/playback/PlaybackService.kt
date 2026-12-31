@@ -5521,7 +5521,19 @@ class PlaybackService : MediaLibraryService() {
         neverStarted: Boolean,
         attempts: Int,
     ): String? {
-        if (verdict != null) return verdict
+        if (verdict != null) {
+            if (player?.repeatMode == Player.REPEAT_MODE_ALL) {
+                if (consecutiveErrorSkips >= MAX_CONSECUTIVE_SKIPS) {
+                    TrackLog.w(
+                        "夜莺音乐",
+                        "$MAX_CONSECUTIVE_SKIPS tracks in a row were unplayable under REPEAT_MODE_ALL — stopping loop",
+                    )
+                    return null
+                }
+                consecutiveErrorSkips++
+            }
+            return verdict
+        }
         if (!neverStarted) return null
         if (consecutiveErrorSkips >= MAX_CONSECUTIVE_SKIPS) {
             TrackLog.w(

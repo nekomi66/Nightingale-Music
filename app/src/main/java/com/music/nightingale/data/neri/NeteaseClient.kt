@@ -99,13 +99,16 @@ object NeteaseCookieStore {
         "_ntes_nuid" to NeteaseCrypto.randomHex(16),
     )
 
+    private fun sanitizeHeaderToken(raw: String): String =
+        raw.trim().filter { it.code in 0x20..0x7E }
+
     fun parseCookieHeader(raw: String): Map<String, String> {
         val out = LinkedHashMap<String, String>()
-        raw.split(';').forEach { part ->
+        raw.replace('\r', ';').replace('\n', ';').split(';').forEach { part ->
             val idx = part.indexOf('=')
             if (idx > 0) {
-                val k = part.substring(0, idx).trim()
-                val v = part.substring(idx + 1).trim()
+                val k = sanitizeHeaderToken(part.substring(0, idx))
+                val v = sanitizeHeaderToken(part.substring(idx + 1))
                 if (k.isNotEmpty()) out[k] = v
             }
         }

@@ -503,7 +503,11 @@ class HarmonyArtworkBitmapLoader(
 ) : BitmapLoader {
 
     private val executor: ListeningExecutorService =
-        MoreExecutors.listeningDecorator(Executors.newFixedThreadPool(2))
+        MoreExecutors.listeningDecorator(
+            Executors.newFixedThreadPool(2) { r ->
+                Thread(r, "harmony-art").apply { isDaemon = true }
+            },
+        )
 
     override fun supportsMimeType(mimeType: String): Boolean =
         mimeType.startsWith("image/", ignoreCase = true)
@@ -538,23 +542,38 @@ class HarmonyArtworkBitmapLoader(
     }.getOrNull()
 
     private fun loadLocal(uri: Uri): ByteArray? {
+        // Extract embedded picture via MediaMetadataRetriever first so large
+        // local FLAC/WAV/DSF audio files are never read whole into heap memory.
         runCatching {
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                val raw = stream.readBytes()
-                if (raw.isNotEmpty()) {
-                    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeByteArray(raw, 0, raw.size, opts)
-                    if (opts.outWidth > 0 && opts.outHeight > 0) return raw
-                }
-            }
-        }
-        return runCatching {
             val mmr = MediaMetadataRetriever()
             try {
                 mmr.setDataSource(context, uri)
-                mmr.embeddedPicture
+                mmr.embeddedPicture?.takeIf { it.isNotEmpty() }
             } finally {
                 runCatching { mmr.release() }
+            }
+        }.getOrNull()?.let { return it }
+
+        val maxImageBytes = 8 * 1024 * 1024
+        return runCatching {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                val buffer = java.io.ByteArrayOutputStream()
+                val chunk = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val read = stream.read(chunk)
+                    if (read <= 0) break
+                    total += read
+                    if (total > maxImageBytes) return@use null
+                    buffer.write(chunk, 0, read)
+                }
+                val raw = buffer.toByteArray()
+                if (raw.isNotEmpty()) {
+                    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(raw, 0, raw.size, opts)
+                    if (opts.outWidth > 0 && opts.outHeight > 0) return@use raw
+                }
+                null
             }
         }.getOrNull()
     }

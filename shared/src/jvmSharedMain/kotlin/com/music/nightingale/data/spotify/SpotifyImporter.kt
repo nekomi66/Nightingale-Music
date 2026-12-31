@@ -16,6 +16,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -210,21 +212,28 @@ object SpotifyImporter {
                 if (!response.isSuccessful) error("HTTP ${response.code}")
                 response.body?.string().orEmpty()
             }
-            val content = json.parseToJsonElement(body).jsonObject["data"]?.jsonObject
-                ?.get("playlistV2")?.jsonObject?.get("content")?.jsonObject
+            val root = json.parseToJsonElement(body) as? JsonObject ?: break
+            val content = (root["data"] as? JsonObject)
+                ?.let { it["playlistV2"] as? JsonObject }
+                ?.let { it["content"] as? JsonObject }
                 ?: break
-            val items = content["items"]?.jsonArray ?: break
+            val items = content["items"] as? JsonArray ?: break
             for (item in items) {
-                val data = item.jsonObject["itemV2"]?.jsonObject?.get("data")?.jsonObject ?: continue
-                val title = data["name"]?.jsonPrimitive?.content?.trim().orEmpty()
+                val itemObj = item as? JsonObject ?: continue
+                val data = (itemObj["itemV2"] as? JsonObject)?.get("data") as? JsonObject ?: continue
+                val title = (data["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 if (title.isEmpty()) continue
-                val artist = data["artists"]?.jsonObject?.get("items")?.jsonArray
-                    ?.mapNotNull { it.jsonObject["profile"]?.jsonObject?.get("name")?.jsonPrimitive?.content }
+                val artist = ((data["artists"] as? JsonObject)?.get("items") as? JsonArray)
+                    ?.mapNotNull { entry ->
+                        ((entry as? JsonObject)?.get("profile") as? JsonObject)
+                            ?.let { it["name"] as? JsonPrimitive }
+                            ?.contentOrNull
+                    }
                     ?.joinToString(", ")
                     .orEmpty()
                 out.add(SpotifyImportTrack(title = title, artist = artist))
             }
-            val total = content["totalCount"]?.jsonPrimitive?.content?.toIntOrNull() ?: break
+            val total = (content["totalCount"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: break
             offset += items.size
             if (items.isEmpty() || offset >= total) break
         }

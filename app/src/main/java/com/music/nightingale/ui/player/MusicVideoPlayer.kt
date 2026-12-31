@@ -832,10 +832,18 @@ object MusicVideoEngine {
     private fun sync() {
         val audio = controller ?: return
         val exo = player ?: return
-        if (loadedId == null || exo.playbackState == Player.STATE_IDLE || exo.playbackState == Player.STATE_ENDED) return
+        if (loadedId == null || exo.playbackState == Player.STATE_IDLE) return
         val speed = audio.playbackParameters.speed
         val audioPos = audio.currentPosition
         val now = System.currentTimeMillis()
+        if (exo.playbackState == Player.STATE_ENDED) {
+            val videoDur = exo.duration
+            if (videoDur > 0L && audioPos < videoDur - 500L && now - lastSeekAt > 120L) {
+                seek(exo, audioPos)
+                exo.playWhenReady = audio.isPlaying
+            }
+            return
+        }
         if (!audio.isPlaying) {
             exo.playWhenReady = false
             setSpeed(exo, speed)
