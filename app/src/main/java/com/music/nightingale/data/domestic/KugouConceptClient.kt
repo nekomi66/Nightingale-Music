@@ -1338,7 +1338,7 @@ object KugouConceptClient {
                         adFailure = "广告VIP 触发酷狗风控验证（20028），建议在酷狗概念版 App 内手动看一次广告解除"
                         stepDone = true
                     }
-                    adResp.httpCode == 0 && attempt < 2 -> {
+                    adResp.httpStatus == null && attempt < 2 -> {
                         delay(1_500L)
                         continue
                     }

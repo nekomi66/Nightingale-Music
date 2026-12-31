@@ -2035,9 +2035,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun refreshHome(identity: String?) = coroutineScope {
         if (topPicksJob?.isActive != true) loadTopPicks(identity, rebuild = false)
         val shelves = runCatching {
-            com.music.nightingale.data.neri.MultiSourceFeedRepository.buildHomeShelves(
-                loggedIn = com.music.nightingale.data.neri.NeteaseCookieStore.isLoggedIn,
-            )
+            com.music.nightingale.data.neri.MultiSourceFeedRepository.buildHomeShelves(getApplication())
         }.getOrDefault(emptyList())
         if (identity != listenerKey()) return@coroutineScope
         if (shelves.isNotEmpty()) {
