@@ -42,13 +42,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="v1.64-nightingale"
-          NOTES="Nightingale Music v1.64（开发者：Nekomi · GPL-3.0）
-
-          > [!CAUTION]
-          > **🔴 重要提示：任何分发和宣传建议先通过 \`support@7319520.xyz\` 支持邮箱发送，之后再宣传和分发。**
-          > *（本提示仅为社区礼仪与协作建议，不构成 GPL-3.0 协议第 7 条之外的附加限制，亦不影响任何人依法享有的 GPL-3.0 全部自由权利。）*
-
-          ### v1.64 更新内容
+          NOTES="### v1.64 更新内容
           - **新增 Apple Music 逐字歌词 (TTML) 与更精细的逐字平滑**：新增独立 Apple Music 逐字歌词源（自动多镜像优选），自动优先选择真正带完整逐字时间轴的歌词提供商，并对中文/日韩多字词块自动做逐字细分平滑。
           - **本地音乐逐字歌词识别与单次匹配**：支持识别本地歌曲内嵌及同目录外挂的 \`.ttml\` / \`.yrc\` / \`.krc\` / \`.elrc\` / \`.lrc\`（含行内方括号逐字格式）；缺少内嵌封面或本地歌词时仅联网匹配一次并持久化缓存。
           - **新增酷我音乐登录与酷我推荐流**：支持网页登录与手动粘贴 Cookie 保存酷我账号，探索推荐流新增「酷我音乐」独立通道并融入智能混合推荐。
@@ -58,7 +52,14 @@ jobs:
           - **Android 手机 / 平板 / 折叠屏（正式签名 Release）**：\`Nightingale-Music-arm64-v8a.apk\` / \`universal\` / \`armeabi-v7a\` / \`x86_64\`
           - **Android TV 电视版（最低支持 Android 4.4 / API 19，正式签名 Release）**：\`Nightingale-Music-TV-android4.4+.apk\`
           - **Windows 桌面端**：\`Nightingale-Music-1.64-windows-x64-setup.exe\`
-          - **Linux 桌面端**：\`Nightingale-Music-1.64-linux-amd64.deb\` / \`Nightingale-Music-1.64-linux-x86_64.pkg.tar.zst\` / \`Nightingale-Music-1.64-linux-x86_64.AppImage\`"
+          - **Linux 桌面端**：\`Nightingale-Music-1.64-linux-amd64.deb\` / \`Nightingale-Music-1.64-linux-x86_64.pkg.tar.zst\` / \`Nightingale-Music-1.64-linux-x86_64.AppImage\`
+
+          ---
+          Nightingale Music v1.64（开发者：Nekomi · GPL-3.0）
+
+          > [!CAUTION]
+          > **🔴 重要提示：任何分发和宣传建议先通过 \`support@7319520.xyz\` 支持邮箱发送，之后再宣传和分发。**
+          > *（本提示仅为社区礼仪与协作建议，不构成 GPL-3.0 协议第 7 条之外的附加限制，亦不影响任何人依法享有的 GPL-3.0 全部自由权利。）*"
           if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
             gh release edit "$TAG" -R "${{ github.repository }}" --notes "$NOTES"
           else
