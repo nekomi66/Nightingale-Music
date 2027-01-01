@@ -86,8 +86,8 @@ object EmbeddedLyrics {
                 else -> sidecarLines ?: embeddedLines
             } ?: return@withContext null
 
-            // Apply the same fine word-timing & backing-vocal pass as network sources.
-            best.refineWordTimings().withBackgroundVocals()
+            // Apply the same backing-vocal pass as network sources, preserving authentic word/syllable timings.
+            best.withBackgroundVocals()
         }
 
     /**

@@ -4,7 +4,6 @@ import android.content.Context
 import com.music.nightingale.data.domestic.KuwoMusicClient
 import com.music.nightingale.data.lyrics.EmbeddedLyrics
 import com.music.nightingale.data.lyrics.LyricLine
-import com.music.nightingale.data.lyrics.refineWordTimings
 import com.music.nightingale.data.lyrics.toEnhancedLrc
 import com.music.nightingale.data.lyrics.toLrc
 import com.music.nightingale.data.lyrics.withBackgroundVocals
@@ -62,7 +61,7 @@ object LocalMatchCache {
             val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
                 ?.takeIf { it.isNotBlank() }
                 ?: return@withContext null
-            EmbeddedLyrics.linesOf(raw)?.refineWordTimings()?.withBackgroundVocals()
+            EmbeddedLyrics.linesOf(raw)?.withBackgroundVocals()
         }
 
     /** Persists the one-time online lyrics match result (including word-by-word timings). */

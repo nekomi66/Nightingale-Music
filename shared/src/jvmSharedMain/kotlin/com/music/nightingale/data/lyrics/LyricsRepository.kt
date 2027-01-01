@@ -249,7 +249,7 @@ object LyricsRepository {
      * subdivision for CJK/multi-word spans, plus answering vocal splitting.
      */
     private fun result(source: LyricsSource, lines: List<LyricLine>) =
-        Result(source, lines.refineWordTimings().withBackgroundVocals())
+        Result(source, lines.withBackgroundVocals())
 
     /**
      * Longest the lookup will wait to find out which recording this is.
