@@ -91,6 +91,7 @@ fun AccountAndScrobblingScreen(
         val biliCookies by com.music.nightingale.data.neri.BiliCookieStore.cookies.collectAsStateWithLifecycle()
         val kugouState by com.music.nightingale.data.domestic.KugouConceptStore.state.collectAsStateWithLifecycle()
         val sodaState by com.music.nightingale.data.domestic.SodaMusicStore.state.collectAsStateWithLifecycle()
+        val kuwoState by com.music.nightingale.data.domestic.KuwoMusicStore.state.collectAsStateWithLifecycle()
         val neteaseLoggedIn = !neteaseCookies["MUSIC_U"].isNullOrBlank()
         val biliLoggedIn = !biliCookies["SESSDATA"].isNullOrBlank()
 
@@ -116,9 +117,9 @@ fun AccountAndScrobblingScreen(
                 icon = SfIcons.GraphicEq,
                 title = "酷狗音乐概念版",
                 subtitle = if (kugouState.isLoggedIn) {
-                    "已登录 ${kugouState.nickname.ifBlank { kugouState.userid }} · ${kugouState.lastCheckInMessage.ifBlank { "每日自动领 VIP" }}"
+                    "已登录 ${kugouState.nickname.ifBlank { kugouState.userid }} · ${kugouState.lastCheckInMessage.ifBlank { "每日自动签到" }}"
                 } else {
-                    "点击打开内置登录（支持自动签到领概念版 VIP）"
+                    "点击打开内置登录（同步酷狗概念版曲库与歌单）"
                 },
                 onClick = { activeLoginPlatform = com.music.nightingale.ui.components.DomesticLoginPlatform.KUGOU },
             )
@@ -132,6 +133,17 @@ fun AccountAndScrobblingScreen(
                     "点击打开内置登录（解锁推荐流与每日打卡）"
                 },
                 onClick = { activeLoginPlatform = com.music.nightingale.ui.components.DomesticLoginPlatform.SODA },
+            )
+            RowDivider()
+            SettingsRow(
+                icon = SfIcons.MusicNote,
+                title = "酷我音乐",
+                subtitle = if (kuwoState.isLoggedIn) {
+                    "已登录 ${kuwoState.nickname.ifBlank { kuwoState.userid.ifBlank { "酷我账号" } }} · 点击重新登录"
+                } else {
+                    "点击打开内置登录（网页登录或粘贴 Cookie，解锁酷我高品音质）"
+                },
+                onClick = { activeLoginPlatform = com.music.nightingale.ui.components.DomesticLoginPlatform.KUWO },
             )
             RowDivider()
             SettingsRow(

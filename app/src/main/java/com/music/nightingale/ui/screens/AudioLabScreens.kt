@@ -321,6 +321,40 @@ fun StudioDspScreen(
             }
 
             SettingsGroup(
+                header = "K 歌人声分离（Karaoke）",
+                footer = "三频段分频实时消除居中主唱人声，同时完整保留 160 Hz 以下鼓点低频与立体声伴奏乐器；关闭时零开销直通。",
+            ) {
+                SettingsRow(
+                    icon = SfIcons.MusicNote,
+                    title = "开启 K 歌伴奏模式",
+                    subtitle = if (cfg.karaokeEnabled) {
+                        "已开启 · 人声保留 ${(cfg.karaokeVocalLevel * 100).roundToInt()}%"
+                    } else {
+                        "关闭（原唱直通）"
+                    },
+                    trailing = {
+                        IosSwitch(
+                            checked = cfg.karaokeEnabled,
+                            onCheckedChange = { MonsterAudioBus.update { c -> c.copy(karaokeEnabled = it) } },
+                        )
+                    },
+                    onClick = { MonsterAudioBus.update { c -> c.copy(karaokeEnabled = !c.karaokeEnabled) } },
+                )
+                if (cfg.karaokeEnabled) {
+                    RowDivider()
+                    SliderRow(
+                        icon = SfIcons.Tune,
+                        title = "主唱人声保留比例",
+                        value = "${(cfg.karaokeVocalLevel * 100).roundToInt()}%",
+                        sliderValue = cfg.karaokeVocalLevel,
+                        onSliderValue = { MonsterAudioBus.update { c -> c.copy(karaokeVocalLevel = it) } },
+                        valueRange = 0f..1f,
+                        steps = 19,
+                    )
+                }
+            }
+
+            SettingsGroup(
                 header = "Studio DSP 效果器",
                 footer = "启用后将在浮点 DSP 管线中实时叠加声场宽度、乒乓延时回声、录音室混响、合唱与防削波软限幅。",
             ) {

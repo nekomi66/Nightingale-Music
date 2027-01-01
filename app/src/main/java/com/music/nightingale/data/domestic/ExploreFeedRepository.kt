@@ -4,6 +4,7 @@ import com.music.nightingale.data.model.Song
 import com.music.nightingale.data.neri.NeteaseClient
 import com.music.nightingale.data.neri.NeteaseCookieStore
 import com.music.nightingale.data.sources.KugouConceptSource.Companion.toSong
+import com.music.nightingale.data.sources.KuwoSource.Companion.toSong
 import com.music.nightingale.data.sources.NeteaseSource.Companion.toSong
 import com.music.nightingale.data.sources.SodaMusicSource.Companion.toSong
 import com.music.nightingale.data.sources.SourceKind
@@ -28,7 +29,7 @@ enum class ExploreFeedSource(
         key = "mixed",
         label = "智能混合推荐",
         shortLabel = "智能混合",
-        subtitle = "自动融合网易云、酷狗概念版与汽水音乐推荐流",
+        subtitle = "自动融合网易云、酷狗概念版、汽水与酷我音乐推荐流",
     ),
     SODA(
         key = "soda",
@@ -47,6 +48,12 @@ enum class ExploreFeedSource(
         label = "酷狗概念版推荐流",
         shortLabel = "酷狗概念版",
         subtitle = "使用酷狗概念版每日推荐与飙升热歌流",
+    ),
+    KUWO(
+        key = "kuwo",
+        label = "酷我音乐推荐流",
+        shortLabel = "酷我音乐",
+        subtitle = "使用酷我音乐热歌榜、新歌榜、飙升榜与热门雷达",
     ),
     ;
 
@@ -68,6 +75,7 @@ data class ExploreFeedItem(
  * - NetEase Cloud Music (daily recommended, personal FM, personalized new songs, charts)
  * - Kugou Concept Edition (everyday song recommend, curated rank/radar feeds)
  * - Soda Music (`/luna/pc/feed/song-tab`: default / fresh / familiar)
+ * - Kuwo Music (hot, new, soaring, and viral chart feeds)
  */
 object ExploreFeedRepository {
 
@@ -124,7 +132,7 @@ object ExploreFeedRepository {
         val safePage = page.coerceAtLeast(1)
         when (source) {
             ExploreFeedSource.MIXED -> coroutineScope {
-                val perSource = ((pageSize + 2) / 3).coerceAtLeast(10)
+                val perSource = ((pageSize + 3) / 4).coerceAtLeast(8)
                 val sodaDeferred = async {
                     withTimeoutOrNull(8_000L) { fetchSoda(safePage, perSource) }.orEmpty()
                 }
@@ -134,10 +142,14 @@ object ExploreFeedRepository {
                 val kugouDeferred = async {
                     withTimeoutOrNull(8_000L) { fetchKugou(safePage, perSource) }.orEmpty()
                 }
+                val kuwoDeferred = async {
+                    withTimeoutOrNull(8_000L) { fetchKuwo(safePage, perSource) }.orEmpty()
+                }
                 val soda = sodaDeferred.await()
                 val netease = neteaseDeferred.await()
                 val kugou = kugouDeferred.await()
-                interleave(listOf(soda, netease, kugou), seenKeys = seenKeys, limit = pageSize)
+                val kuwo = kuwoDeferred.await()
+                interleave(listOf(soda, netease, kugou, kuwo), seenKeys = seenKeys, limit = pageSize)
             }
             ExploreFeedSource.SODA -> {
                 val soda = withTimeoutOrNull(9_000L) { fetchSoda(safePage, pageSize) }.orEmpty()
@@ -151,6 +163,30 @@ object ExploreFeedRepository {
                 val kugou = withTimeoutOrNull(9_000L) { fetchKugou(safePage, pageSize) }.orEmpty()
                 interleave(listOf(kugou), seenKeys = seenKeys, limit = pageSize)
             }
+            ExploreFeedSource.KUWO -> {
+                val kuwo = withTimeoutOrNull(9_000L) { fetchKuwo(safePage, pageSize) }.orEmpty()
+                interleave(listOf(kuwo), seenKeys = seenKeys, limit = pageSize)
+            }
+        }
+    }
+
+    private suspend fun fetchKuwo(page: Int, limit: Int): List<ExploreFeedItem> {
+        val cfgId = configIdFor(SourceKind.KUWO, "kuwo")
+        val reason = when ((page - 1) % 4) {
+            0 -> "酷我音乐 · 飙升热歌"
+            1 -> "酷我音乐 · 新歌推荐"
+            2 -> "酷我音乐 · 热门金曲"
+            else -> "酷我音乐 · 抖音热歌"
+        }
+        val tracks = runCatching {
+            KuwoMusicClient.getRankSongs(page = page, limit = limit.coerceAtLeast(12))
+        }.getOrDefault(emptyList())
+        return tracks.map { track ->
+            ExploreFeedItem(
+                song = track.toSong(cfgId).copy(radioName = reason),
+                source = ExploreFeedSource.KUWO,
+                reason = reason,
+            )
         }
     }
 

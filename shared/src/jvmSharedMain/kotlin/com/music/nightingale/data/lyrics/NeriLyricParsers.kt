@@ -37,8 +37,11 @@ object NeriLyricParsers {
         if (text.isBlank()) return emptyList()
 
         val primary = when {
+            isTtml(text) -> TtmlLyrics.parse(text)
             isYrc(text) -> parseYrc(text)
+            isKrcText(text) -> parseKrcText(text)
             isSrtOrVtt(text) -> parseSrtOrVtt(text)
+            isInlineBracketWordLrc(text) -> parseInlineBracketWordLrc(text)
             else -> parseLrcOrEnhanced(text)
         }
         if (primary.isEmpty()) return emptyList()
@@ -48,8 +51,83 @@ object NeriLyricParsers {
         return if (translated.isNotEmpty()) mergeTranslations(primary, translated) else primary
     }
 
+    fun isTtml(text: String): Boolean =
+        text.contains("<tt", ignoreCase = true) && text.contains("<p", ignoreCase = true)
+
     fun isYrc(text: String): Boolean =
         text.lineSequence().take(40).any { YRC_LINE_REGEX.matches(it.trim()) && YRC_WORD_REGEX.containsMatchIn(it) }
+
+    fun isKrcText(text: String): Boolean =
+        text.lineSequence().take(40).any { KRC_LINE_REGEX.matches(it.trim()) && KRC_WORD_REGEX.containsMatchIn(it) }
+
+    /** Detects `[00:12.34]你[00:12.56]好[00:12.89]吗` inline-bracket word-by-word LRC. */
+    fun isInlineBracketWordLrc(text: String): Boolean =
+        text.lineSequence().take(40).any { rawLine ->
+            val stamps = LRC_TIME_REGEX.findAll(rawLine).toList()
+            stamps.size >= 2 && stamps.zipWithNext().any { (a, b) ->
+                rawLine.substring(a.range.last + 1, b.range.first).isNotBlank()
+            }
+        }
+
+    fun parseKrcText(krcText: String): List<LyricLine> = buildList {
+        krcText.lineSequence().forEach { rawLine ->
+            val m = KRC_LINE_REGEX.matchEntire(rawLine.trim()) ?: return@forEach
+            val lineStart = m.groupValues[1].toLongOrNull() ?: return@forEach
+            val lineDur = m.groupValues[2].toLongOrNull() ?: 0L
+            val words = KRC_WORD_REGEX.findAll(m.groupValues[3]).mapNotNull { wm ->
+                val wOff = wm.groupValues[1].toLongOrNull() ?: return@mapNotNull null
+                val wDur = wm.groupValues[2].toLongOrNull() ?: 0L
+                val wText = wm.groupValues[3]
+                if (wText.isEmpty()) null else LyricWord(lineStart + wOff, lineStart + wOff + maxOf(20L, wDur), wText)
+            }.toList()
+            val text = words.joinToString("") { it.text }.trim()
+            if (text.isNotBlank() && !isCreditLine(text)) {
+                add(LyricLine(timeMs = lineStart, text = text, words = words, sungUntilMs = (lineStart + lineDur).takeIf { lineDur > 0 }))
+            }
+        }
+    }.sortedBy { it.timeMs }
+
+    fun parseInlineBracketWordLrc(lrc: String): List<LyricLine> = buildList {
+        lrc.lineSequence().forEach { rawLine ->
+            val line = rawLine.trim()
+            if (line.isBlank()) return@forEach
+            val stamps = LRC_TIME_REGEX.findAll(line).toList()
+            if (stamps.isEmpty()) return@forEach
+            val hasInlineText = stamps.size >= 2 && stamps.zipWithNext().any { (a, b) ->
+                line.substring(a.range.last + 1, b.range.first).isNotBlank()
+            }
+            if (hasInlineText) {
+                val words = buildList {
+                    for (idx in stamps.indices) {
+                        val cur = stamps[idx]
+                        val next = stamps.getOrNull(idx + 1)
+                        val segText = if (next != null) {
+                            line.substring(cur.range.last + 1, next.range.first)
+                        } else {
+                            line.substring(cur.range.last + 1)
+                        }
+                        if (segText.isEmpty()) continue
+                        val startMs = toMillis(cur.groupValues[1], cur.groupValues[2], cur.groupValues[3])
+                        val endMs = if (next != null) {
+                            maxOf(startMs + 25L, toMillis(next.groupValues[1], next.groupValues[2], next.groupValues[3]))
+                        } else {
+                            startMs + 350L
+                        }
+                        add(LyricWord(startMs = startMs, endMs = endMs, text = segText))
+                    }
+                }
+                val fullText = words.joinToString("") { it.text }.trim()
+                val firstStart = words.firstOrNull()?.startMs
+                    ?: toMillis(stamps.first().groupValues[1], stamps.first().groupValues[2], stamps.first().groupValues[3])
+                if (fullText.isNotBlank() && !isCreditLine(fullText)) {
+                    add(LyricLine(timeMs = firstStart, text = fullText, words = words, sungUntilMs = words.lastOrNull()?.endMs))
+                }
+            } else {
+                // Fall back to standard LRC for non-inline lines in the same file
+                addAll(parseLrcOrEnhanced(line))
+            }
+        }
+    }.sortedBy { it.timeMs }
 
     fun isSrtOrVtt(text: String): Boolean =
         text.startsWith("WEBVTT", ignoreCase = true) ||

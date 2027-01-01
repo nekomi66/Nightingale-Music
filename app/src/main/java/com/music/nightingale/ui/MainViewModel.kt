@@ -440,15 +440,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         _lyricsChecked.value = false
         lyricsJob = viewModelScope.launch {
+            val app = getApplication<android.app.Application>()
             var embeddedPlain: List<LyricLine>? = null
             if (localUri != null) {
-                EmbeddedLyrics.forUri(getApplication(), localUri)?.let { embedded ->
+                // Trigger one-time cover artwork match in background for local tracks without embedded art
+                launch(Dispatchers.IO) {
+                    runCatching {
+                        com.music.nightingale.data.LocalMatchCache.matchCoverOnce(app, localUri, title, artist)
+                    }
+                }
+                EmbeddedLyrics.forUri(app, localUri)?.let { embedded ->
                     if (generation != lyricsGeneration) return@launch
                     _lyrics.value = embedded
                     _lyricsSource.value = null
                     _lyricsChecked.value = true
                     if (EmbeddedLyrics.isSynced(embedded)) return@launch
                     embeddedPlain = embedded
+                }
+                // Local track had no synced local/sidecar lyrics: check one-time online match cache
+                if (com.music.nightingale.data.LocalMatchCache.hasAttemptedLyrics(app, localUri)) {
+                    val cached = com.music.nightingale.data.LocalMatchCache.readCachedLyrics(app, localUri)
+                    if (generation != lyricsGeneration) return@launch
+                    if (cached != null) {
+                        _lyrics.value = cached
+                        _lyricsSource.value = null
+                    } else if (embeddedPlain != null) {
+                        _lyrics.value = embeddedPlain
+                        _lyricsSource.value = null
+                    }
+                    _lyricsChecked.value = true
+                    return@launch
                 }
             }
             if (durationMs <= 0L) {
@@ -471,6 +492,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // or a provider the listener picked by hand, displaces them.
             val selected = picked
                 ?: found?.takeIf { embeddedPlain == null || EmbeddedLyrics.isSynced(it.lines) }
+            if (localUri != null) {
+                com.music.nightingale.data.LocalMatchCache.saveLyricsMatch(app, localUri, selected?.lines)
+            }
             if (selected == null && embeddedPlain != null) {
                 _lyrics.value = embeddedPlain
                 _lyricsSource.value = null

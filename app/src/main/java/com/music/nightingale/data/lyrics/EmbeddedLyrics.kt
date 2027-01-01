@@ -67,26 +67,71 @@ object EmbeddedLyrics {
      */
     suspend fun forUri(context: Context, uriString: String): List<LyricLine>? =
         withContext(Dispatchers.IO) {
-            val raw = runCatching { read(context, Uri.parse(uriString)) }
-                .onFailure { Log.d(TAG, "no embedded lyrics in $uriString: ${it.message}") }
+            val uri = Uri.parse(uriString)
+            val filePath = resolveLocalFilePath(context, uri)
+            val sidecarLines = sidecar(filePath)?.let(::linesOf)
+            val embeddedLines = runCatching {
+                open(context, uri)?.use { fromBytes(it.readAtMost(MAX_TAG_BYTES)) }
+            }.onFailure { Log.d(TAG, "no embedded lyrics in $uriString: ${it.message}") }
                 .getOrNull()
-                ?: return@withContext null
-            // The same last pass the network sources get, so a downloaded track
-            // and a streamed one draw their backing vocals the same way.
-            linesOf(raw)?.withBackgroundVocals()
+                ?.let(::linesOf)
+
+            // Prefer whichever local source carries genuine word-by-word timing,
+            // then whichever is synced, then plain text.
+            val best = when {
+                sidecarLines != null && isWordSynced(sidecarLines) -> sidecarLines
+                embeddedLines != null && isWordSynced(embeddedLines) -> embeddedLines
+                sidecarLines != null && isSynced(sidecarLines) -> sidecarLines
+                embeddedLines != null && isSynced(embeddedLines) -> embeddedLines
+                else -> sidecarLines ?: embeddedLines
+            } ?: return@withContext null
+
+            // Apply the same fine word-timing & backing-vocal pass as network sources.
+            best.refineWordTimings().withBackgroundVocals()
         }
 
     /**
-     * [raw] as lines: LRC where it is stamped, else the words as plain,
-     * unsynced lines — which is how most taggers store lyrics, and what an
-     * MP3's `USLT` usually holds (#1020). Null when there is nothing to show.
+     * Parses [raw] into [LyricLine]s, recognizing every common word-by-word and
+     * line-by-line format used in local audio tags and sidecar files:
+     * Apple Music TTML, NetEase YRC, Kugou KRC plaintext, inline-bracket word LRC
+     * (`[00:12.34]你[00:12.56]好`), Enhanced A2 LRC (`<00:12.34>`), SRT/VTT,
+     * standard LRC, and plain untimed lyrics.
      */
     internal fun linesOf(raw: String): List<LyricLine>? {
-        val synced = LrcLib.parseLrc(raw).takeIf { lines -> lines.any { it.text.isNotBlank() } }
+        val cleaned = raw.removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n').trim()
+        if (cleaned.isEmpty()) return null
+
+        // 1) Apple Music TTML
+        if (NeriLyricParsers.isTtml(cleaned)) {
+            val ttml = TtmlLyrics.parse(cleaned).takeIf { lines -> lines.any { it.text.isNotBlank() } }
+            if (ttml != null) return ttml
+        }
+        // 2) NetEase YRC `[start,dur](wStart,wDur,0)word`
+        if (NeriLyricParsers.isYrc(cleaned)) {
+            val yrc = NeriLyricParsers.parseYrc(cleaned).takeIf { lines -> lines.any { it.text.isNotBlank() } }
+            if (yrc != null) return yrc
+        }
+        // 3) Kugou KRC plaintext `[start,dur]<off,dur,0>word`
+        if (NeriLyricParsers.isKrcText(cleaned)) {
+            val krc = NeriLyricParsers.parseKrcText(cleaned).takeIf { lines -> lines.any { it.text.isNotBlank() } }
+            if (krc != null) return krc
+        }
+        // 4) Inline-bracket word-by-word LRC `[00:12.34]你[00:12.56]好[00:12.89]吗`
+        if (NeriLyricParsers.isInlineBracketWordLrc(cleaned)) {
+            val inline = NeriLyricParsers.parseInlineBracketWordLrc(cleaned)
+                .takeIf { lines -> lines.any { it.text.isNotBlank() } }
+            if (inline != null) return inline
+        }
+        // 5) Enhanced A2 LRC (`<mm:ss.xx>`) & standard LRC (`[mm:ss.xx]`)
+        val synced = LrcLib.parseLrc(cleaned).takeIf { lines -> lines.any { it.text.isNotBlank() } }
         if (synced != null) return synced
-        // An LRC header with no stamped lines under it (`[ar:…]`, `[ti:…]`,
-        // `[length:…]`) is metadata, not words to sing.
-        return raw.lineSequence().map { it.trim() }
+        // 6) SRT / WebVTT
+        if (NeriLyricParsers.isSrtOrVtt(cleaned)) {
+            val srt = NeriLyricParsers.parseSrtOrVtt(cleaned).takeIf { lines -> lines.any { it.text.isNotBlank() } }
+            if (srt != null) return srt
+        }
+        // 7) Plain untimed lyrics (ignoring bare LRC ID tags)
+        return cleaned.lineSequence().map { it.trim() }
             .filter { it.isNotEmpty() && !LRC_ID_TAG.matches(it) }
             .map { LyricLine(0L, it) }.toList().ifEmpty { null }
     }
@@ -98,35 +143,53 @@ object EmbeddedLyrics {
      */
     fun isSynced(lines: List<LyricLine>): Boolean = lines.any { it.timeMs > 0L }
 
-    /** The raw LRC text for the file, preferring this app's word-timed field. */
-    private fun read(context: Context, uri: Uri): String? =
-        sidecar(uri.path.takeIf { uri.scheme == "file" })
-            ?: open(context, uri)?.use { fromBytes(it.readAtMost(MAX_TAG_BYTES)) }
+    /** Whether [lines] carry word-by-word karaoke timings. */
+    fun isWordSynced(lines: List<LyricLine>): Boolean = lines.any { it.isWordSynced }
+
+    private fun resolveLocalFilePath(context: Context, uri: Uri): String? {
+        if (uri.scheme == "file") return uri.path
+        if (uri.scheme == "content") {
+            return runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(android.provider.MediaStore.Audio.Media.DATA),
+                    null,
+                    null,
+                    null,
+                )?.use { c ->
+                    val col = c.getColumnIndex(android.provider.MediaStore.Audio.Media.DATA)
+                    if (col >= 0 && c.moveToFirst()) c.getString(col)?.takeIf { it.isNotBlank() } else null
+                }
+            }.getOrNull()
+        }
+        return null
+    }
 
     /**
-     * The `lyrics.lrc` written next to the offline package playlist at [path].
-     *
-     * Recognised by the playlist rather than by the directory it sits in: the
-     * package lives under a path this module has no business knowing, and a
-     * local `.m3u8` is only ever one of these packages — nothing else in the
-     * app saves a playlist to disk. What the sidecar holds is the enhanced A2
-     * form where the download found one, which is why it is preferred over a
-     * container search rather than used as a fallback to it.
-     *
-     * Takes the path rather than the `Uri` it came out of so the pairing with
-     * the writers can be tested on a real directory, without a device.
+     * Reads sidecar lyric files next to [path]:
+     * - For offline `.m3u8` packages: `lyrics.lrc`
+     * - For any local audio file `<stem>.<ext>`: `<stem>.ttml`, `<stem>.yrc`,
+     *   `<stem>.krc`, `<stem>.elrc`, `<stem>.lrc` (preferring word-synced formats first).
      */
     internal fun sidecar(path: String?): String? {
-        val playlist = path?.let(::File)?.takeIf { it.name.endsWith(".m3u8", ignoreCase = true) }
-            ?: return null
-        val file = File(playlist.parentFile ?: return null, "lyrics.lrc")
-        // Bounded for the same reason [MAX_TAG_BYTES] is: this is read into a
-        // string, and the size on disk is the only thing that says how big one.
-        if (!file.isFile || file.length() !in 1..MAX_TAG_BYTES.toLong()) return null
-        return runCatching { file.readText() }
-            .onFailure { Log.d(TAG, "could not read $file: ${it.message}") }
-            .getOrNull()
-            ?.takeIf { it.isNotBlank() }
+        val audioFile = path?.let(::File) ?: return null
+        val dir = audioFile.parentFile ?: return null
+        val candidates = if (audioFile.name.endsWith(".m3u8", ignoreCase = true)) {
+            listOf(File(dir, "lyrics.lrc"))
+        } else {
+            val stem = audioFile.nameWithoutExtension
+            if (stem.isBlank()) return null
+            listOf("ttml", "yrc", "krc", "elrc", "lrc").map { ext -> File(dir, "$stem.$ext") }
+        }
+        for (file in candidates) {
+            if (!file.isFile || file.length() !in 1..MAX_TAG_BYTES.toLong()) continue
+            val text = runCatching { file.readText(Charsets.UTF_8) }
+                .onFailure { Log.d(TAG, "could not read $file: ${it.message}") }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+            if (text != null) return text
+        }
+        return null
     }
 
     /**

@@ -390,6 +390,7 @@ fun SongActionsMenu(
             if (startsGroup()) IosMenuSeparator()
             if (showSleepTimer) {
                 val showSpectrum by AppSettings.showNowPlayingSpectrum.collectAsStateWithLifecycle()
+                val monsterCfg by com.music.nightingale.playback.fusion.MonsterAudioBus.config.collectAsStateWithLifecycle()
                 ActionRow(
                     icon = SfIcons.GraphicEq,
                     label = "实时频谱",
@@ -400,6 +401,16 @@ fun SongActionsMenu(
                     AppSettings.setShowNowPlayingSpectrum(next)
                     if (next) {
                         com.music.nightingale.playback.fusion.MonsterAudioBus.update { it.copy(visualizerEnabled = true) }
+                    }
+                }
+                ActionRow(
+                    icon = SfIcons.MusicNote,
+                    label = "K 歌人声分离",
+                    value = if (monsterCfg.karaokeEnabled) "伴奏模式" else "关闭",
+                    accent = palette.accent,
+                ) {
+                    com.music.nightingale.playback.fusion.MonsterAudioBus.update {
+                        it.copy(karaokeEnabled = !it.karaokeEnabled)
                     }
                 }
                 ActionRow(

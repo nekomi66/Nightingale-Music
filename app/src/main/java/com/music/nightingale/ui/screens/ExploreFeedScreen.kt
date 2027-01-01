@@ -798,6 +798,7 @@ private fun sourceIcon(source: ExploreFeedSource): ImageVector = when (source) {
     ExploreFeedSource.SODA -> Icons.Rounded.LocalDrink
     ExploreFeedSource.NETEASE -> Icons.Rounded.Cloud
     ExploreFeedSource.KUGOU -> Icons.Rounded.GraphicEq
+    ExploreFeedSource.KUWO -> Icons.Rounded.MusicNote
 }
 
 private fun sourceBadgeColor(source: ExploreFeedSource): Color = when (source) {
@@ -805,4 +806,5 @@ private fun sourceBadgeColor(source: ExploreFeedSource): Color = when (source) {
     ExploreFeedSource.SODA -> Color(0xFF2EE59D)
     ExploreFeedSource.NETEASE -> Color(0xFFFF6B6B)
     ExploreFeedSource.KUGOU -> Color(0xFF4DA6FF)
+    ExploreFeedSource.KUWO -> Color(0xFFFFC107)
 }

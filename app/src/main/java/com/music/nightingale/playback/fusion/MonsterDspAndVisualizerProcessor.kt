@@ -40,6 +40,10 @@ data class MonsterDspConfig(
     val playbackPitch: Float = 1.0f,
     /** Toggle 32-band FFT frequency-reactive visualizer overlay on Now Playing cover (default off) */
     val visualizerEnabled: Boolean = false,
+    /** Real-time Karaoke vocal separation / accompaniment mode (default off) */
+    val karaokeEnabled: Boolean = false,
+    /** Remaining lead vocal level when Karaoke mode is on: 0f = full vocal cut, 1f = original */
+    val karaokeVocalLevel: Float = 0.15f,
 )
 
 data class AudioSignalChainSnapshot(
@@ -99,6 +103,8 @@ object MonsterAudioBus {
             playbackSpeed = store.getFloat("playback_speed", 1.0f).coerceIn(0.25f, 3.0f),
             playbackPitch = store.getFloat("playback_pitch", 1.0f).coerceIn(0.5f, 2.0f),
             visualizerEnabled = store.getBoolean("visualizer_enabled", false),
+            karaokeEnabled = store.getBoolean("karaoke_enabled", false),
+            karaokeVocalLevel = store.getFloat("karaoke_vocal_level", 0.15f).coerceIn(0f, 1f),
         )
     }
 
@@ -115,6 +121,7 @@ object MonsterAudioBus {
                 chorusWet = it.chorusWet.coerceIn(0f, 0.85f),
                 playbackSpeed = it.playbackSpeed.coerceIn(0.25f, 3.0f),
                 playbackPitch = it.playbackPitch.coerceIn(0.5f, 2.0f),
+                karaokeVocalLevel = it.karaokeVocalLevel.coerceIn(0f, 1f),
             )
         }
         _config.value = next
@@ -134,6 +141,8 @@ object MonsterAudioBus {
             ?.putFloat("playback_speed", next.playbackSpeed)
             ?.putFloat("playback_pitch", next.playbackPitch)
             ?.putBoolean("visualizer_enabled", next.visualizerEnabled)
+            ?.putBoolean("karaoke_enabled", next.karaokeEnabled)
+            ?.putFloat("karaoke_vocal_level", next.karaokeVocalLevel)
             ?.apply()
         if (next.playbackSpeed != prev.playbackSpeed || next.playbackPitch != prev.playbackPitch) {
             onSpeedPitchChanged?.invoke(next.playbackSpeed, next.playbackPitch)

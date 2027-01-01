@@ -134,6 +134,7 @@ class NightingaleApplication : Application(), SingletonImageLoader.Factory, Conf
             com.music.nightingale.data.neri.SubsonicProfileStore.init(this)
             com.music.nightingale.data.domestic.KugouConceptStore.init(this)
             com.music.nightingale.data.domestic.SodaMusicStore.init(this)
+            com.music.nightingale.data.domestic.KuwoMusicStore.init(this)
             com.music.nightingale.data.domestic.AutoCheckInManager.init(this)
             com.music.nightingale.data.neri.NeriLyricsBridge.install(this)
             com.music.nightingale.data.neri.NeriCloudSync.init(this)

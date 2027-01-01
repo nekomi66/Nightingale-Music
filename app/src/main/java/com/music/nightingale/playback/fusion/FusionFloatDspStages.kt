@@ -194,44 +194,62 @@ class MonsterFloatStage(
     private var chorusPos = 0
     private var chorusPhase = 0.0
 
-    private val fftN = 512
+    // 1024-point 50%-overlap zero-GC FFT analyzer
+    private val fftN = 1024
+    private val fftHop = 512
     private val fftRing = FloatArray(fftN)
-    private var fftFill = 0
+    private var fftWritePos = 0
+    private var fftHopCount = 0
     private val fftReal = FloatArray(fftN)
     private val fftImag = FloatArray(fftN)
     private val hann = FloatArray(fftN) { i -> (0.5 * (1.0 - cos(2.0 * PI * i / (fftN - 1)))).toFloat() }
     private val smoothBands = FloatArray(32)
     private val rawBands = FloatArray(32)
-    private val bandLoBin = IntArray(32)
-    private val bandHiBin = IntArray(32)
+    private val bandExactLo = DoubleArray(32)
+    private val bandExactHi = DoubleArray(32)
+    private var adaptiveCeilDb = -10f
     private var fftFrameCounter = 0
-    private var fftPublishStride = 3
+    private var fftPublishStride = 2
+
+    // Zero-GC 3-band Crossover Karaoke vocal separator state (bass <160Hz, vocal 160Hz-4.6kHz, air >4.6kHz)
+    private var karaokeLowL = 0f
+    private var karaokeLowR = 0f
+    private var karaokeHighL = 0f
+    private var karaokeHighR = 0f
+    private var karaokeLowAlpha = 0.02f
+    private var karaokeHighAlpha = 0.45f
+    private var appliedVocalLevel = 1f
 
     init {
         rebuildFftBinTable(sampleRate)
+        rebuildKaraokeCoeffs(sampleRate)
+    }
+
+    private fun rebuildKaraokeCoeffs(sr: Int) {
+        val safeSr = sr.coerceAtLeast(8_000).toDouble()
+        karaokeLowAlpha = (1.0 - kotlin.math.exp(-2.0 * PI * 160.0 / safeSr)).toFloat().coerceIn(0.001f, 0.5f)
+        karaokeHighAlpha = (1.0 - kotlin.math.exp(-2.0 * PI * 4_600.0 / safeSr)).toFloat().coerceIn(0.05f, 0.95f)
     }
 
     private fun rebuildFftBinTable(sr: Int) {
-        val halfN = fftN / 2
-        val minF = 32.0
-        val maxF = (sr / 2.0).coerceAtMost(16_000.0).coerceAtLeast(minF * 2.0)
+        val minF = 36.0
+        val maxF = (sr / 2.0).coerceAtMost(15_500.0).coerceAtLeast(minF * 2.0)
         val binHz = sr.toDouble() / fftN
         for (b in 0 until 32) {
             val fLo = minF * (maxF / minF).pow(b / 32.0)
             val fHi = minF * (maxF / minF).pow((b + 1) / 32.0)
-            val lo = (fLo / binHz).toInt().coerceIn(1, halfN - 1)
-            val hi = (fHi / binHz).toInt().coerceIn(lo, halfN - 1)
-            bandLoBin[b] = lo
-            bandHiBin[b] = hi
+            bandExactLo[b] = fLo / binHz
+            bandExactHi[b] = fHi / binHz
         }
-        // Target ~30 Hz spectrum publish rate regardless of 44.1 / 48 / 96 / 192 kHz sample rate
-        fftPublishStride = (sr / (fftN * 30)).coerceAtLeast(2)
+        // Target ~45 Hz spectrum publish rate regardless of 44.1 / 48 / 96 / 192 kHz sample rate
+        fftPublishStride = (sr / (fftHop * 45)).coerceAtLeast(1)
     }
 
     override fun configure(sampleRate: Int, channelCount: Int) {
         this.sampleRate = sampleRate.coerceAtLeast(8_000)
         this.channels = channelCount.coerceAtLeast(1)
         rebuildFftBinTable(this.sampleRate)
+        rebuildKaraokeCoeffs(this.sampleRate)
         val echoCap = (this.sampleRate * 0.7f).toInt().coerceAtLeast(8_192)
         if (echoBufL.size != echoCap) {
             echoBufL = FloatArray(echoCap)
@@ -254,8 +272,10 @@ class MonsterFloatStage(
         if (frames <= 0) return
         val cfg = MonsterAudioBus.config.value
         val runFft = isAudible() && cfg.visualizerEnabled && MonsterAudioBus.hasSpectrumObservers
-        // True zero-CPU bypass when Studio DSP is off and no UI surface is observing the spectrum.
-        if (!cfg.enabled && !runFft) return
+        val targetVocal = if (cfg.karaokeEnabled) cfg.karaokeVocalLevel.coerceIn(0f, 1f) else 1f
+        val runKaraoke = cfg.karaokeEnabled || appliedVocalLevel < 0.999f
+        // True zero-CPU bypass when Studio DSP, Karaoke, and Spectrum are all inactive.
+        if (!cfg.enabled && !runKaraoke && !runFft) return
 
         val stride = block.channelCount.coerceAtLeast(1)
         val stereo = stride >= 2
@@ -264,11 +284,43 @@ class MonsterFloatStage(
         val delaySamples = ((cfg.echoDelayMs / 1000f) * sampleRate).toInt().coerceIn(64, echoBufL.size - 1)
         val chorusPhaseStep = 2.0 * PI * 0.85 / sampleRate
         val reverbFb = (0.68f + cfg.reverbRoomSize * 0.25f).coerceIn(0.65f, 0.92f)
+        val lowA = karaokeLowAlpha
+        val highA = karaokeHighAlpha
 
         var idx = 0
         for (f in 0 until frames) {
             var l = samples[idx]
             var r = if (stereo) samples[idx + 1] else l
+            var modified = false
+
+            if (runKaraoke && stereo) {
+                appliedVocalLevel += (targetVocal - appliedVocalLevel) * 0.0025f
+                if (abs(appliedVocalLevel - targetVocal) < 0.0005f) appliedVocalLevel = targetVocal
+                if (appliedVocalLevel < 0.999f) {
+                    // 3-band split: keep deep bass (<160 Hz) intact, cancel center-panned vocal (160 Hz-4.6 kHz),
+                    // gently tame vocal sibilance (>4.6 kHz) while widening backing instruments.
+                    karaokeLowL += lowA * (l - karaokeLowL)
+                    karaokeLowR += lowA * (r - karaokeLowR)
+                    karaokeHighL += highA * (l - karaokeHighL)
+                    karaokeHighR += highA * (r - karaokeHighR)
+
+                    val vocalBandL = karaokeHighL - karaokeLowL
+                    val vocalBandR = karaokeHighR - karaokeLowR
+                    val airL = l - karaokeHighL
+                    val airR = r - karaokeHighR
+
+                    val midV = 0.5f * (vocalBandL + vocalBandR)
+                    val sideV = 0.5f * (vocalBandL - vocalBandR)
+                    val cutAmount = 1f - appliedVocalLevel
+                    val outMidV = midV * appliedVocalLevel
+                    val outSideV = sideV * (1f + 0.18f * cutAmount)
+                    val airGain = 1f - 0.28f * cutAmount
+
+                    l = karaokeLowL + (outMidV + outSideV) + airL * airGain
+                    r = karaokeLowR + (outMidV - outSideV) + airR * airGain
+                    modified = true
+                }
+            }
 
             if (cfg.enabled) {
                 if (stereo && abs(cfg.stereoWidth - 1f) > 0.01f) {
@@ -335,15 +387,20 @@ class MonsterFloatStage(
                         r *= scale
                     }
                 }
+                modified = true
+            }
 
+            if (modified) {
                 samples[idx] = l.coerceIn(-1f, 1f)
                 if (stereo) samples[idx + 1] = r.coerceIn(-1f, 1f)
             }
 
             if (runFft) {
-                fftRing[fftFill++] = 0.5f * (l + r)
-                if (fftFill >= fftN) {
-                    fftFill = 0
+                fftRing[fftWritePos] = 0.5f * (l + r)
+                fftWritePos = (fftWritePos + 1) and (fftN - 1)
+                fftHopCount++
+                if (fftHopCount >= fftHop) {
+                    fftHopCount = 0
                     fftFrameCounter++
                     if (fftFrameCounter % fftPublishStride == 0) {
                         computeSpectrum32()
@@ -356,9 +413,12 @@ class MonsterFloatStage(
     }
 
     private fun computeSpectrum32() {
+        val mask = fftN - 1
+        var ringIdx = fftWritePos
         for (i in 0 until fftN) {
-            fftReal[i] = fftRing[i] * hann[i]
+            fftReal[i] = fftRing[ringIdx] * hann[i]
             fftImag[i] = 0f
+            ringIdx = (ringIdx + 1) and mask
         }
         var j = 0
         for (i in 1 until fftN) {
@@ -402,32 +462,58 @@ class MonsterFloatStage(
         }
 
         val halfN = fftN / 2
+        var frameMaxDb = -90f
         for (b in 0 until 32) {
-            val loBin = bandLoBin[b]
-            val hiBin = bandHiBin[b]
-            var peakMag = 0f
-            var sumSq = 0f
-            val span = (hiBin - loBin + 1).coerceAtLeast(1)
-            for (k in loBin..hiBin) {
-                val mag = sqrt(fftReal[k] * fftReal[k] + fftImag[k] * fftImag[k]) / halfN
-                if (mag > peakMag) peakMag = mag
-                sumSq += mag * mag
+            val exactLo = bandExactLo[b]
+            val exactHi = bandExactHi[b]
+            val loBin = exactLo.toInt().coerceIn(1, halfN - 1)
+            val hiBin = exactHi.toInt().coerceIn(loBin, halfN - 1)
+            val energy: Float = if (hiBin == loBin) {
+                val centerBin = ((exactLo + exactHi) * 0.5).coerceIn(1.0, (halfN - 2).toDouble())
+                val i0 = centerBin.toInt()
+                val frac = (centerBin - i0).toFloat()
+                val m0 = sqrt(fftReal[i0] * fftReal[i0] + fftImag[i0] * fftImag[i0]) / halfN
+                val m1 = sqrt(fftReal[i0 + 1] * fftReal[i0 + 1] + fftImag[i0 + 1] * fftImag[i0 + 1]) / halfN
+                m0 * (1f - frac) + m1 * frac
+            } else {
+                var peakMag = 0f
+                var sumSq = 0f
+                val span = (hiBin - loBin + 1).coerceAtLeast(1)
+                for (k in loBin..hiBin) {
+                    val mag = sqrt(fftReal[k] * fftReal[k] + fftImag[k] * fftImag[k]) / halfN
+                    if (mag > peakMag) peakMag = mag
+                    sumSq += mag * mag
+                }
+                val rmsMag = sqrt(sumSq / span)
+                peakMag * 0.58f + rmsMag * 0.42f
             }
-            val rmsMag = sqrt(sumSq / span)
-            val hybridMag = peakMag * 0.65f + rmsMag * 0.35f
-            // Gentle pink-noise perceptual tilt (+9 dB across 32 Hz..16 kHz) so treble dances with bass
-            val tiltDb = (b / 31f) * 9.5f
-            val db = (20.0 * log10(hybridMag.toDouble().coerceAtLeast(1e-5))).toFloat() + tiltDb
-            rawBands[b] = ((db + 64f) / 54f).coerceIn(0f, 1f)
+            val tiltDb = (b / 31f) * 14f - 2f
+            val db = (20.0 * log10(energy.toDouble().coerceAtLeast(1e-6))).toFloat() + tiltDb
+            if (db > frameMaxDb) frameMaxDb = db
+            rawBands[b] = db
+        }
+
+        val targetCeil = frameMaxDb.coerceIn(-22f, -3f)
+        adaptiveCeilDb = if (targetCeil > adaptiveCeilDb) {
+            adaptiveCeilDb * 0.85f + targetCeil * 0.15f
+        } else {
+            adaptiveCeilDb * 0.992f + targetCeil * 0.008f
+        }
+        val floorDb = (adaptiveCeilDb - 44f).coerceIn(-68f, -58f)
+        val spanDb = (adaptiveCeilDb - floorDb).coerceAtLeast(24f)
+
+        for (b in 0 until 32) {
+            val norm = ((rawBands[b] - floorDb) / spanDb).coerceIn(0f, 1f)
+            rawBands[b] = norm.pow(1.18f)
         }
         for (b in 0 until 32) {
             val prev = if (b > 0) rawBands[b - 1] else rawBands[b]
             val next = if (b < 31) rawBands[b + 1] else rawBands[b]
             val spatial = prev * 0.16f + rawBands[b] * 0.68f + next * 0.16f
             smoothBands[b] = if (spatial > smoothBands[b]) {
-                smoothBands[b] * 0.34f + spatial * 0.66f
+                smoothBands[b] * 0.28f + spatial * 0.72f
             } else {
-                smoothBands[b] * 0.80f + spatial * 0.20f
+                smoothBands[b] * 0.78f + spatial * 0.22f
             }
         }
         MonsterAudioBus.publishSpectrum(smoothBands)
@@ -439,11 +525,20 @@ class MonsterFloatStage(
         combL.forEach { it.fill(0f) }; combR.forEach { it.fill(0f) }
         combIdxL.fill(0); combIdxR.fill(0)
         chorusBufL.fill(0f); chorusBufR.fill(0f); chorusPos = 0
-        fftFill = 0
+        karaokeLowL = 0f; karaokeLowR = 0f
+        karaokeHighL = 0f; karaokeHighR = 0f
+        fftRing.fill(0f)
+        fftWritePos = 0
+        fftHopCount = 0
     }
 
     override fun reset() {
         flush()
+        appliedVocalLevel = if (MonsterAudioBus.config.value.karaokeEnabled) {
+            MonsterAudioBus.config.value.karaokeVocalLevel.coerceIn(0f, 1f)
+        } else {
+            1f
+        }
         smoothBands.fill(0f)
         if (isAudible()) {
             MonsterAudioBus.publishSpectrum(smoothBands)

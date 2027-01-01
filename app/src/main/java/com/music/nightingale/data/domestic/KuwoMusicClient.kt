@@ -41,10 +41,12 @@ object KuwoMusicClient {
     private const val ANDROID_UA =
         "okhttp/3.10.0"
 
-    fun streamHeaders(): Map<String, String> = mapOf(
-        "User-Agent" to WEB_UA,
-        "Referer" to "https://www.kuwo.cn/",
-    )
+    fun streamHeaders(): Map<String, String> = buildMap {
+        put("User-Agent", WEB_UA)
+        put("Referer", "https://www.kuwo.cn/")
+        val cookie = KuwoMusicStore.state.value.cookie
+        if (cookie.isNotBlank()) put("Cookie", cookie)
+    }
 
     private fun normalizeCoverUrl(raw: String?): String? {
         val trimmed = raw?.trim().orEmpty()

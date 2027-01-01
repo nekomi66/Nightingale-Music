@@ -92,7 +92,7 @@ object LyricsRepository {
         album: String? = null,
         sources: Set<LyricsSource> = LyricsSource.entries.toSet(),
         order: List<LyricsSource> = LyricsSource.entries,
-        prioritizeSyllableSync: Boolean = false,
+        prioritizeSyllableSync: Boolean = true,
         isrc: String? = null,
         /** Called from the provider job itself, including for lazily-started providers. */
         onSourceStarted: ((LyricsSource) -> Unit)? = null,
@@ -167,33 +167,35 @@ object LyricsRepository {
     }
 
     /**
-     * The first word-synced result in [racing] order; failing that, the first
-     * line-synced one; failing that, the first plain one. Without
-     * [prioritizeSyllableSync], the first timed result wins outright.
-     *
-     * Plain and line-synced are kept apart: a plain result that happened to
-     * arrive first must not shadow a line-synced one further down the order.
+     * The first richly word-synced result in [racing] order; failing that, any
+     * partial word-synced result; failing that, the first line-synced one;
+     * failing that, the first plain one. Without [prioritizeSyllableSync], the
+     * first timed result wins outright.
      */
     internal suspend fun pick(
         racing: List<Pair<LyricsSource, suspend () -> Result?>>,
         prioritizeSyllableSync: Boolean,
     ): Result? {
+        var partialWordSynced: Result? = null
         var lineSynced: Result? = null
         var plain: Result? = null
         for ((source, await) in racing) {
             // If we already found a line-synced or better result, skip Genius completely
-            if ((lineSynced ?: plain) != null && source == LyricsSource.GENIUS) continue
+            if ((partialWordSynced ?: lineSynced ?: plain) != null && source == LyricsSource.GENIUS) continue
 
             val found = runCatching { await() }.getOrNull() ?: continue
-            if (found.lines.any { it.isWordSynced }) return found
-            if (found.lines.any { it.timeMs > 0 }) {
+            if (found.lines.hasRichWordSync()) return found
+            if (found.lines.any { it.isWordSynced }) {
+                if (!prioritizeSyllableSync) return found
+                if (partialWordSynced == null) partialWordSynced = found
+            } else if (found.lines.any { it.timeMs > 0 }) {
                 if (!prioritizeSyllableSync) return found
                 if (lineSynced == null) lineSynced = found
             } else if (plain == null) {
                 plain = found
             }
         }
-        return lineSynced ?: plain
+        return partialWordSynced ?: lineSynced ?: plain
     }
 
     /** Hook installed by :app to supply Netease YRC, Bilibili CC, and Navidrome/Subsonic lyrics. */
@@ -214,6 +216,7 @@ object LyricsRepository {
         get: suspend (String) -> String?,
     ): List<LyricLine>? {
         val found = when (source) {
+            LyricsSource.APPLE_MUSIC -> AppleMusicLyrics.lyrics(title, artist, durationMs, album, isrc, hit, get)
             LyricsSource.NETEASE_YRC,
             LyricsSource.KUGOU_KRC,
             LyricsSource.QQ_QRC,
@@ -242,14 +245,11 @@ object LyricsRepository {
     }
 
     /**
-     * Whichever source won, its lines get the same last pass: the answering
-     * vocal split off the lead so it can be drawn under it. Done here rather
-     * than in each parser because most of them write it as a bracket and only
-     * [TtmlLyrics] knows it structurally — [withBackgroundVocals] leaves that
-     * one's own split alone.
+     * Whichever source won, its lines get the same last pass: fine word-timing
+     * subdivision for CJK/multi-word spans, plus answering vocal splitting.
      */
     private fun result(source: LyricsSource, lines: List<LyricLine>) =
-        Result(source, lines.withBackgroundVocals())
+        Result(source, lines.refineWordTimings().withBackgroundVocals())
 
     /**
      * Longest the lookup will wait to find out which recording this is.

@@ -40,6 +40,11 @@ enum class LyricsSource(
     // [LRC_RED] is ahead of all of them: it is where [BINI_LYRICS] gets its
     // documents now, so asking it directly is the same Apple timing without
     // the middleman, and it is the one a dead mirror can't take down with it.
+    APPLE_MUSIC(
+        label = "Apple Music 逐字歌词 (TTML)",
+        detail = "Apple Music 音节级逐字与和声歌词（自动优选多镜像）",
+        wordSynced = true,
+    ),
     KUGOU_KRC(
         label = "酷狗逐字歌词 (KRC)",
         detail = "酷狗音乐官方逐字卡拉OK歌词（默认优先）",

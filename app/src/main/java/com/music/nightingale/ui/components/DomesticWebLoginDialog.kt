@@ -182,6 +182,19 @@ enum class DomesticLoginPlatform(
         hint = "支持 B站网页登录或官方扫码登录，解锁无损与收藏夹",
         supportsQr = true,
     ),
+    KUWO(
+        displayName = "酷我音乐",
+        loginUrl = "https://www.kuwo.cn/",
+        cookieDomains = listOf(
+            "https://www.kuwo.cn",
+            "https://m.kuwo.cn",
+            "https://kuwo.cn",
+        ),
+        hint = "打开网页后点击右上角登录，或切换「粘贴 Cookie」保存酷我登录态",
+        useDesktopUa = true,
+        supportsQr = false,
+        supportsWebLogin = true,
+    ),
 }
 
 private const val MOBILE_UA =
@@ -271,6 +284,7 @@ fun DomesticWebLoginDialog(
             DomesticLoginPlatform.BILI -> listOf("SESSDATA")
             DomesticLoginPlatform.SODA -> listOf("sessionid", "sessionid_ss", "sid_tt", "sid_guard")
             DomesticLoginPlatform.KUGOU -> listOf("token", "t", "userid", "KugooID")
+            DomesticLoginPlatform.KUWO -> listOf("userid", "websid", "kw_token", "uid")
         }
         return domesticCookieMarker(header, names)
     }
@@ -301,12 +315,16 @@ fun DomesticWebLoginDialog(
         }
         val kgUid = cookieValue(merged, "userid").ifBlank { cookieValue(merged, "KugooID") }
         val kgTok = cookieValue(merged, "token").ifBlank { cookieValue(merged, "t") }
+        val kwUid = cookieValue(merged, "userid").ifBlank { cookieValue(merged, "uid") }
+        val kwSid = cookieValue(merged, "websid").ifBlank { cookieValue(merged, "sid") }
         val matched = when (platform) {
             DomesticLoginPlatform.NETEASE -> cookieValue(merged, "MUSIC_U").isNotBlank()
             DomesticLoginPlatform.BILI -> cookieValue(merged, "SESSDATA").isNotBlank()
             DomesticLoginPlatform.SODA -> sodaHasSessionCookie(merged)
             DomesticLoginPlatform.KUGOU ->
                 kgTok.isNotBlank() && kgUid.isNotBlank() && kgUid != "0"
+            DomesticLoginPlatform.KUWO ->
+                (kwUid.isNotBlank() && kwUid != "0") || kwSid.isNotBlank()
         }
         if (!matched && !force) return
         if (!force) {
@@ -364,6 +382,17 @@ fun DomesticWebLoginDialog(
                         com.music.nightingale.data.domestic.AutoCheckInManager.triggerSoon()
                         val nick = KugouConceptStore.state.value.nickname.ifBlank { "已登录" }
                         finish("酷狗音乐概念版登录成功 · $nick")
+                    }
+                    DomesticLoginPlatform.KUWO -> {
+                        if (!matched) {
+                            if (force) status = "未检测到酷我登录态（userid / websid），请先在网页登录或粘贴 Cookie"
+                            return@launch
+                        }
+                        com.music.nightingale.data.domestic.KuwoMusicStore.saveCookie(merged)
+                        val nick = com.music.nightingale.data.domestic.KuwoMusicStore.state.value.let {
+                            it.nickname.ifBlank { it.userid.ifBlank { "已登录" } }
+                        }
+                        finish("酷我音乐登录成功 · $nick")
                     }
                 }
             } finally {
@@ -622,6 +651,17 @@ fun DomesticWebLoginDialog(
                         com.music.nightingale.data.domestic.AutoCheckInManager.triggerSoon()
                         showPaste = false
                         finish("酷狗音乐概念版登录成功")
+                    }
+                    DomesticLoginPlatform.KUWO -> {
+                        val uid = cookieValue(merged, "userid").ifBlank { cookieValue(merged, "uid") }
+                        val sid = cookieValue(merged, "websid").ifBlank { cookieValue(merged, "sid") }
+                        if (uid.isBlank() && sid.isBlank()) {
+                            status = "未找到 userid / websid，请粘贴完整酷我登录 Cookie"
+                            return@launch
+                        }
+                        com.music.nightingale.data.domestic.KuwoMusicStore.saveCookie(merged)
+                        showPaste = false
+                        finish("酷我音乐登录成功")
                     }
                 }
             } finally {
@@ -1005,6 +1045,7 @@ fun DomesticWebLoginDialog(
                                     DomesticLoginPlatform.KUGOU -> "粘贴 token=…; userid=… 或 t=…; KugooID=…，也支持 userid:token。"
                                     DomesticLoginPlatform.SODA -> "粘贴包含 sessionid / sid_tt 的完整 Cookie。"
                                     DomesticLoginPlatform.BILI -> "粘贴包含 SESSDATA 的完整 Bilibili Cookie。"
+                                    DomesticLoginPlatform.KUWO -> "粘贴包含 userid / websid 的完整酷我音乐 Cookie。"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
