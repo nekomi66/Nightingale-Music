@@ -92,6 +92,11 @@ fun AccountAndScrobblingScreen(
         val kugouState by com.music.nightingale.data.domestic.KugouConceptStore.state.collectAsStateWithLifecycle()
         val sodaState by com.music.nightingale.data.domestic.SodaMusicStore.state.collectAsStateWithLifecycle()
         val kuwoState by com.music.nightingale.data.domestic.KuwoMusicStore.state.collectAsStateWithLifecycle()
+        val qqState by com.music.nightingale.data.domestic.QqMusicStore.state.collectAsStateWithLifecycle()
+        val miguState by com.music.nightingale.data.domestic.MiguMusicStore.state.collectAsStateWithLifecycle()
+        val huaweiState by com.music.nightingale.data.domestic.HuaweiMusicStore.state.collectAsStateWithLifecycle()
+        val xiaomiState by com.music.nightingale.data.domestic.XiaomiMusicStore.state.collectAsStateWithLifecycle()
+        val appleState by com.music.nightingale.data.domestic.AppleMusicStore.state.collectAsStateWithLifecycle()
         val neteaseLoggedIn = !neteaseCookies["MUSIC_U"].isNullOrBlank()
         val biliLoggedIn = !biliCookies["SESSDATA"].isNullOrBlank()
 
@@ -102,8 +107,8 @@ fun AccountAndScrobblingScreen(
         val coroutineScope = androidx.compose.runtime.rememberCoroutineScope()
 
         SettingsGroup(
-            header = "国内音乐账号（内置一键登录）",
-            footer = "点击任意平台即可在应用内直接登录，自动捕获并加密保存登录态，无需手动复制 Cookie。",
+            header = "音乐平台账号（内置一键登录）",
+            footer = "点击任意平台即可在应用内直接登录，自动捕获并保存登录态，同步个人收藏歌单与专属推荐流。",
             topSpacing = 0.dp,
         ) {
             SettingsRow(
@@ -111,6 +116,17 @@ fun AccountAndScrobblingScreen(
                 title = "网易云音乐",
                 subtitle = if (neteaseLoggedIn) "已登录${neteaseNick?.let { " · $it" }.orEmpty()} · 点击重新登录" else "点击打开内置登录（解锁心动推荐与高清音质）",
                 onClick = { activeLoginPlatform = com.music.nightingale.ui.components.DomesticLoginPlatform.NETEASE },
+            )
+            RowDivider()
+            SettingsRow(
+                icon = SfIcons.MusicNote,
+                title = "QQ 音乐",
+                subtitle = if (qqState.isLoggedIn) {
+                    "已登录 ${qqState.nickname.ifBlank { qqState.uin.ifBlank { "QQ 账号" } }} · 已同步歌单"
+                } else {
+                    "点击打开内置登录（同步 QQ 音乐收藏歌单与推荐流）"
+                },
+                onClick = { activeLoginPlatform = com.music.nightingale.ui.components.DomesticLoginPlatform.QQ },
             )
             RowDivider()
             SettingsRow(
@@ -139,11 +155,55 @@ fun AccountAndScrobblingScreen(
                 icon = SfIcons.MusicNote,
                 title = "酷我音乐",
                 subtitle = if (kuwoState.isLoggedIn) {
-                    "已登录 ${kuwoState.nickname.ifBlank { kuwoState.userid.ifBlank { "酷我账号" } }} · 点击重新登录"
+                    "已登录 ${kuwoState.nickname.ifBlank { kuwoState.userid.ifBlank { "酷我账号" } }} · 已同步歌单"
                 } else {
-                    "点击打开内置登录（网页登录或粘贴 Cookie，解锁酷我高品音质）"
+                    "点击打开内置登录（同步酷我歌单与高品音质）"
                 },
                 onClick = { activeLoginPlatform = com.music.nightingale.ui.components.DomesticLoginPlatform.KUWO },
+            )
+            RowDivider()
+            SettingsRow(
+                icon = SfIcons.GraphicEq,
+                title = "咪咕音乐",
+                subtitle = if (miguState.isLoggedIn) {
+                    "已登录 ${miguState.nickname.ifBlank { miguState.userId.ifBlank { "咪咕账号" } }} · 已同步歌单"
+                } else {
+                    "点击打开内置登录（同步咪咕音乐收藏歌单与推荐流）"
+                },
+                onClick = { activeLoginPlatform = com.music.nightingale.ui.components.DomesticLoginPlatform.MIGU },
+            )
+            RowDivider()
+            SettingsRow(
+                icon = SfIcons.AutoAwesome,
+                title = "华为音乐",
+                subtitle = if (huaweiState.isLoggedIn) {
+                    "已登录 ${huaweiState.nickname.ifBlank { huaweiState.userId.ifBlank { "华为账号" } }} · 已同步歌单"
+                } else {
+                    "点击打开内置登录（同步华为音乐收藏歌单与推荐流）"
+                },
+                onClick = { activeLoginPlatform = com.music.nightingale.ui.components.DomesticLoginPlatform.HUAWEI },
+            )
+            RowDivider()
+            SettingsRow(
+                icon = SfIcons.AutoAwesome,
+                title = "小米音乐",
+                subtitle = if (xiaomiState.isLoggedIn) {
+                    "已登录 ${xiaomiState.nickname.ifBlank { xiaomiState.userId.ifBlank { "小米账号" } }} · 已同步歌单"
+                } else {
+                    "点击打开内置登录（同步小米音乐收藏歌单与推荐流）"
+                },
+                onClick = { activeLoginPlatform = com.music.nightingale.ui.components.DomesticLoginPlatform.XIAOMI },
+            )
+            RowDivider()
+            SettingsRow(
+                icon = SfIcons.MusicNote,
+                title = "Apple Music",
+                subtitle = if (appleState.isLoggedIn) {
+                    "已登录 ${appleState.nickname.ifBlank { "Apple Music" }} · 已同步资料库歌单"
+                } else {
+                    "点击打开内置登录（同步 Apple Music 资料库歌单与热播榜）"
+                },
+                onClick = { activeLoginPlatform = com.music.nightingale.ui.components.DomesticLoginPlatform.APPLE },
             )
             RowDivider()
             SettingsRow(

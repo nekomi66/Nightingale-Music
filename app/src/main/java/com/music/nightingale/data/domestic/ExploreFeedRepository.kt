@@ -29,7 +29,7 @@ enum class ExploreFeedSource(
         key = "mixed",
         label = "智能混合推荐",
         shortLabel = "智能混合",
-        subtitle = "自动融合网易云、酷狗概念版、汽水与酷我音乐推荐流",
+        subtitle = "自动融合网易云、QQ、酷狗、酷我、汽水、咪咕、华为、小米与 Apple Music 推荐流",
     ),
     SODA(
         key = "soda",
@@ -55,6 +55,36 @@ enum class ExploreFeedSource(
         shortLabel = "酷我音乐",
         subtitle = "使用酷我音乐热歌榜、新歌榜、飙升榜与热门雷达",
     ),
+    QQ(
+        key = "qq",
+        label = "QQ 音乐推荐流",
+        shortLabel = "QQ 音乐",
+        subtitle = "使用 QQ 音乐热歌榜、新歌榜、流行指数与飙升榜",
+    ),
+    MIGU(
+        key = "migu",
+        label = "咪咕音乐推荐流",
+        shortLabel = "咪咕音乐",
+        subtitle = "使用咪咕音乐热歌、新歌、飙升与原创榜单流",
+    ),
+    HUAWEI(
+        key = "huawei",
+        label = "华为音乐推荐流",
+        shortLabel = "华为音乐",
+        subtitle = "使用华为音乐云端精选与 Hi-Res 热门推荐流",
+    ),
+    XIAOMI(
+        key = "xiaomi",
+        label = "小米音乐推荐流",
+        shortLabel = "小米音乐",
+        subtitle = "使用小米音乐每日精选与热门榜单推荐流",
+    ),
+    APPLE(
+        key = "apple",
+        label = "Apple Music 推荐流",
+        shortLabel = "Apple Music",
+        subtitle = "使用 Apple Music 全球及华语热播榜推荐流",
+    ),
     ;
 
     companion object {
@@ -76,6 +106,7 @@ data class ExploreFeedItem(
  * - Kugou Concept Edition (everyday song recommend, curated rank/radar feeds)
  * - Soda Music (`/luna/pc/feed/song-tab`: default / fresh / familiar)
  * - Kuwo Music (hot, new, soaring, and viral chart feeds)
+ * - QQ Music, Migu Music, and Huawei Music editorial/chart feeds
  */
 object ExploreFeedRepository {
 
@@ -132,7 +163,7 @@ object ExploreFeedRepository {
         val safePage = page.coerceAtLeast(1)
         when (source) {
             ExploreFeedSource.MIXED -> coroutineScope {
-                val perSource = ((pageSize + 3) / 4).coerceAtLeast(8)
+                val perSource = ((pageSize + 5) / 6).coerceAtLeast(6)
                 val sodaDeferred = async {
                     withTimeoutOrNull(8_000L) { fetchSoda(safePage, perSource) }.orEmpty()
                 }
@@ -145,11 +176,36 @@ object ExploreFeedRepository {
                 val kuwoDeferred = async {
                     withTimeoutOrNull(8_000L) { fetchKuwo(safePage, perSource) }.orEmpty()
                 }
-                val soda = sodaDeferred.await()
-                val netease = neteaseDeferred.await()
-                val kugou = kugouDeferred.await()
-                val kuwo = kuwoDeferred.await()
-                interleave(listOf(soda, netease, kugou, kuwo), seenKeys = seenKeys, limit = pageSize)
+                val qqDeferred = async {
+                    withTimeoutOrNull(8_000L) { fetchQq(safePage, perSource) }.orEmpty()
+                }
+                val miguDeferred = async {
+                    withTimeoutOrNull(8_000L) { fetchMigu(safePage, perSource) }.orEmpty()
+                }
+                val huaweiDeferred = async {
+                    withTimeoutOrNull(8_000L) { fetchHuawei(safePage, perSource) }.orEmpty()
+                }
+                val xiaomiDeferred = async {
+                    withTimeoutOrNull(8_000L) { fetchXiaomi(safePage, perSource) }.orEmpty()
+                }
+                val appleDeferred = async {
+                    withTimeoutOrNull(8_000L) { fetchApple(safePage, perSource) }.orEmpty()
+                }
+                interleave(
+                    listOf(
+                        sodaDeferred.await(),
+                        neteaseDeferred.await(),
+                        kugouDeferred.await(),
+                        kuwoDeferred.await(),
+                        qqDeferred.await(),
+                        miguDeferred.await(),
+                        huaweiDeferred.await(),
+                        xiaomiDeferred.await(),
+                        appleDeferred.await(),
+                    ),
+                    seenKeys = seenKeys,
+                    limit = pageSize,
+                )
             }
             ExploreFeedSource.SODA -> {
                 val soda = withTimeoutOrNull(9_000L) { fetchSoda(safePage, pageSize) }.orEmpty()
@@ -166,6 +222,26 @@ object ExploreFeedRepository {
             ExploreFeedSource.KUWO -> {
                 val kuwo = withTimeoutOrNull(9_000L) { fetchKuwo(safePage, pageSize) }.orEmpty()
                 interleave(listOf(kuwo), seenKeys = seenKeys, limit = pageSize)
+            }
+            ExploreFeedSource.QQ -> {
+                val qq = withTimeoutOrNull(9_000L) { fetchQq(safePage, pageSize) }.orEmpty()
+                interleave(listOf(qq), seenKeys = seenKeys, limit = pageSize)
+            }
+            ExploreFeedSource.MIGU -> {
+                val migu = withTimeoutOrNull(9_000L) { fetchMigu(safePage, pageSize) }.orEmpty()
+                interleave(listOf(migu), seenKeys = seenKeys, limit = pageSize)
+            }
+            ExploreFeedSource.HUAWEI -> {
+                val huawei = withTimeoutOrNull(9_000L) { fetchHuawei(safePage, pageSize) }.orEmpty()
+                interleave(listOf(huawei), seenKeys = seenKeys, limit = pageSize)
+            }
+            ExploreFeedSource.XIAOMI -> {
+                val xiaomi = withTimeoutOrNull(9_000L) { fetchXiaomi(safePage, pageSize) }.orEmpty()
+                interleave(listOf(xiaomi), seenKeys = seenKeys, limit = pageSize)
+            }
+            ExploreFeedSource.APPLE -> {
+                val apple = withTimeoutOrNull(9_000L) { fetchApple(safePage, pageSize) }.orEmpty()
+                interleave(listOf(apple), seenKeys = seenKeys, limit = pageSize)
             }
         }
     }
@@ -187,6 +263,81 @@ object ExploreFeedRepository {
                 source = ExploreFeedSource.KUWO,
                 reason = reason,
             )
+        }
+    }
+
+    private suspend fun fetchQq(page: Int, limit: Int): List<ExploreFeedItem> {
+        val reason = when ((page - 1) % 5) {
+            0 -> "QQ 音乐 · 热歌榜"
+            1 -> "QQ 音乐 · 新歌榜"
+            2 -> "QQ 音乐 · 流行指数"
+            3 -> "QQ 音乐 · 飙升榜"
+            else -> "QQ 音乐 · 热门雷达"
+        }
+        val songs = runCatching {
+            QqMusicClient.getRecommendationFeed(page = page, limit = limit.coerceAtLeast(12))
+        }.getOrDefault(emptyList())
+        return songs.map { song ->
+            ExploreFeedItem(song = song.copy(radioName = reason), source = ExploreFeedSource.QQ, reason = reason)
+        }
+    }
+
+    private suspend fun fetchMigu(page: Int, limit: Int): List<ExploreFeedItem> {
+        val reason = when ((page - 1) % 4) {
+            0 -> "咪咕音乐 · 热歌榜"
+            1 -> "咪咕音乐 · 新歌榜"
+            2 -> "咪咕音乐 · 飙升榜"
+            else -> "咪咕音乐 · 原创榜"
+        }
+        val songs = runCatching {
+            MiguMusicClient.getRecommendationFeed(page = page, limit = limit.coerceAtLeast(12))
+        }.getOrDefault(emptyList())
+        return songs.map { song ->
+            ExploreFeedItem(song = song.copy(radioName = reason), source = ExploreFeedSource.MIGU, reason = reason)
+        }
+    }
+
+    private suspend fun fetchHuawei(page: Int, limit: Int): List<ExploreFeedItem> {
+        val reason = when ((page - 1) % 3) {
+            0 -> "华为音乐 · 精选推荐"
+            1 -> "华为音乐 · Hi-Res 雷达"
+            else -> "华为音乐 · 热门趋势"
+        }
+        val songs = runCatching {
+            HuaweiMusicClient.getRecommendationFeed(page = page, limit = limit.coerceAtLeast(12))
+        }.getOrDefault(emptyList())
+        return songs.map { song ->
+            ExploreFeedItem(song = song.copy(radioName = reason), source = ExploreFeedSource.HUAWEI, reason = reason)
+        }
+    }
+
+    private suspend fun fetchXiaomi(page: Int, limit: Int): List<ExploreFeedItem> {
+        val reason = when ((page - 1) % 3) {
+            0 -> "小米音乐 · 每日精选"
+            1 -> "小米音乐 · 热门榜单"
+            else -> "小米音乐 · 新歌雷达"
+        }
+        val songs = runCatching {
+            XiaomiMusicClient.getRecommendationFeed(page = page, limit = limit.coerceAtLeast(12))
+        }.getOrDefault(emptyList())
+        return songs.map { song ->
+            ExploreFeedItem(song = song.copy(radioName = reason), source = ExploreFeedSource.XIAOMI, reason = reason)
+        }
+    }
+
+    private suspend fun fetchApple(page: Int, limit: Int): List<ExploreFeedItem> {
+        val reason = when ((page - 1) % 5) {
+            0 -> "Apple Music · 中国热播"
+            1 -> "Apple Music · 香港热播"
+            2 -> "Apple Music · 台湾热播"
+            3 -> "Apple Music · 日本热播"
+            else -> "Apple Music · 全球热播"
+        }
+        val songs = runCatching {
+            AppleMusicClient.getRecommendationFeed(page = page, limit = limit.coerceAtLeast(12))
+        }.getOrDefault(emptyList())
+        return songs.map { song ->
+            ExploreFeedItem(song = song.copy(radioName = reason), source = ExploreFeedSource.APPLE, reason = reason)
         }
     }
 

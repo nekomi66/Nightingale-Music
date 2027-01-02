@@ -799,6 +799,11 @@ private fun sourceIcon(source: ExploreFeedSource): ImageVector = when (source) {
     ExploreFeedSource.NETEASE -> Icons.Rounded.Cloud
     ExploreFeedSource.KUGOU -> Icons.Rounded.GraphicEq
     ExploreFeedSource.KUWO -> Icons.Rounded.MusicNote
+    ExploreFeedSource.QQ -> Icons.Rounded.MusicNote
+    ExploreFeedSource.MIGU -> Icons.Rounded.GraphicEq
+    ExploreFeedSource.HUAWEI -> Icons.Rounded.AutoAwesome
+    ExploreFeedSource.XIAOMI -> Icons.Rounded.AutoAwesome
+    ExploreFeedSource.APPLE -> Icons.Rounded.MusicNote
 }
 
 private fun sourceBadgeColor(source: ExploreFeedSource): Color = when (source) {
@@ -807,4 +812,9 @@ private fun sourceBadgeColor(source: ExploreFeedSource): Color = when (source) {
     ExploreFeedSource.NETEASE -> Color(0xFFFF6B6B)
     ExploreFeedSource.KUGOU -> Color(0xFF4DA6FF)
     ExploreFeedSource.KUWO -> Color(0xFFFFC107)
+    ExploreFeedSource.QQ -> Color(0xFF31C27C)
+    ExploreFeedSource.MIGU -> Color(0xFFE91E63)
+    ExploreFeedSource.HUAWEI -> Color(0xFFCF0A2C)
+    ExploreFeedSource.XIAOMI -> Color(0xFFFF6900)
+    ExploreFeedSource.APPLE -> Color(0xFFFA243C)
 }

@@ -329,4 +329,93 @@ object KuwoMusicClient {
         }
         sb.toString().takeIf { it.isNotBlank() }
     }
+
+    data class KuwoUserPlaylist(
+        val id: String,
+        val name: String,
+        val coverUrl: String? = null,
+        val trackCount: Int = 0,
+    )
+
+    suspend fun getUserPlaylists(): List<KuwoUserPlaylist> = withContext(Dispatchers.IO) {
+        val creds = KuwoMusicStore.state.value
+        if (!creds.isLoggedIn) return@withContext emptyList()
+        val out = LinkedHashMap<String, KuwoUserPlaylist>()
+        val urls = listOf(
+            "https://www.kuwo.cn/api/www/playlist/myPlayList?uid=${creds.userid}&pn=1&rn=50",
+            "https://www.kuwo.cn/api/www/playlist/collectPlayList?uid=${creds.userid}&pn=1&rn=50",
+        )
+        for (url in urls) {
+            runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", WEB_UA)
+                    .header("Referer", "https://www.kuwo.cn/")
+                    .header("Cookie", creds.cookie)
+                    .get()
+                    .build()
+                val body = Http.apiClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) resp.body.string() else null
+                } ?: return@runCatching
+                val root = JSONObject(body)
+                val arr = root.optJSONObject("data")?.optJSONArray("data")
+                    ?: root.optJSONObject("data")?.optJSONArray("list")
+                    ?: root.optJSONArray("data")
+                    ?: return@runCatching
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val id = item.optString("id").ifBlank { item.optString("pid") }
+                    if (id.isBlank() || id in out) continue
+                    val name = decodeHtmlEntities(item.optString("name").ifBlank { "酷我歌单" })
+                    val cover = normalizeCoverUrl(item.optString("img").ifBlank { item.optString("pic") })
+                    val count = item.optInt("total", item.optInt("musicNum", 0))
+                    out[id] = KuwoUserPlaylist(id = id, name = name, coverUrl = cover, trackCount = count)
+                }
+            }
+        }
+        out.values.toList()
+    }
+
+    suspend fun getPlaylistTracks(pid: String, limit: Int = 200): List<KuwoTrack> = withContext(Dispatchers.IO) {
+        val creds = KuwoMusicStore.state.value
+        val rn = limit.coerceIn(10, 300)
+        val url = "http://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=$pid&pn=0&rn=$rn&encode=utf8&keyset=pl2012&identity=kuwo&pcmp4=1&vipver=MUSIC_9.0.5.0_W1"
+        val body = runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", WEB_UA)
+                .header("Referer", "https://www.kuwo.cn/")
+                .apply {
+                    if (creds.cookie.isNotBlank()) header("Cookie", creds.cookie)
+                }
+                .get()
+                .build()
+            Http.apiClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) resp.body.string() else null
+            }
+        }.getOrNull() ?: return@withContext emptyList()
+        val root = runCatching { JSONObject(body) }.getOrNull() ?: return@withContext emptyList()
+        val arr = root.optJSONArray("musiclist") ?: return@withContext emptyList()
+        val out = ArrayList<KuwoTrack>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val rid = parseRid(obj.optString("id").ifBlank { obj.optString("rid") })
+            val title = decodeHtmlEntities(obj.optString("name"))
+            if (rid.isBlank() || title.isBlank()) continue
+            val artist = decodeHtmlEntities(obj.optString("artist")).ifBlank { "酷我音乐" }
+            val album = decodeHtmlEntities(obj.optString("album")).takeIf { it.isNotBlank() }
+            val duration = obj.optInt("duration", 0)
+            val cover = normalizeCoverUrl(obj.optString("pic").ifBlank { obj.optString("albumpic") })
+            out += KuwoTrack(
+                rid = rid,
+                title = title,
+                artist = artist,
+                album = album,
+                durationSec = duration,
+                coverUrl = cover,
+                hasLossless = obj.optString("formats").contains("FLAC", ignoreCase = true),
+            )
+        }
+        out
+    }
 }

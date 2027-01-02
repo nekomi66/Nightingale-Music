@@ -66,6 +66,11 @@ class DomesticMusicBackend(
             ?: SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.QISHUI }?.id
             ?: "qishui"
 
+    private fun kuwoConfigId(): String =
+        SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.KUWO && it.enabled }?.id
+            ?: SourceRegistry.configs.value.firstOrNull { it.kind == SourceKind.KUWO }?.id
+            ?: "kuwo"
+
     override suspend fun home(): HomeFeed {
         val shelves = MultiSourceFeedRepository.buildHomeShelves(appContext)
         return HomeFeed(shelves = shelves, continuation = null)
@@ -521,6 +526,110 @@ class DomesticMusicBackend(
                         ),
                     )
                 }
+                browseId.startsWith("$PREFIX_QQ_PLAYLIST:") -> {
+                    val dissid = browseId.removePrefix("$PREFIX_QQ_PLAYLIST:")
+                    val songs = withTimeoutOrNull(30_000L) {
+                        com.music.nightingale.data.domestic.QqMusicClient.getPlaylistTracks(dissid, limit = 200)
+                    }.orEmpty()
+                    val firstCover = songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+                    if (firstCover != null) rememberPlaylistCover(browseId, firstCover)
+                    YtMusicRepository.SongPage(
+                        songs = songs,
+                        continuation = null,
+                        header = InnertubeParser.BrowseHeader(
+                            title = "QQ 音乐歌单",
+                            subtitle = "共 ${songs.size} 首",
+                            thumbnailUrl = firstCover,
+                        ),
+                    )
+                }
+                browseId.startsWith("$PREFIX_KUWO_PLAYLIST:") -> {
+                    val pid = browseId.removePrefix("$PREFIX_KUWO_PLAYLIST:")
+                    val kwCfg = kuwoConfigId()
+                    val songs = withTimeoutOrNull(30_000L) {
+                        com.music.nightingale.data.domestic.KuwoMusicClient.getPlaylistTracks(pid, limit = 200)
+                            .map { with(com.music.nightingale.data.sources.KuwoSource.Companion) { it.toSong(kwCfg) } }
+                    }.orEmpty()
+                    val firstCover = songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+                    if (firstCover != null) rememberPlaylistCover(browseId, firstCover)
+                    YtMusicRepository.SongPage(
+                        songs = songs,
+                        continuation = null,
+                        header = InnertubeParser.BrowseHeader(
+                            title = "酷我歌单",
+                            subtitle = "共 ${songs.size} 首",
+                            thumbnailUrl = firstCover,
+                        ),
+                    )
+                }
+                browseId.startsWith("$PREFIX_MIGU_PLAYLIST:") -> {
+                    val pid = browseId.removePrefix("$PREFIX_MIGU_PLAYLIST:")
+                    val songs = withTimeoutOrNull(30_000L) {
+                        com.music.nightingale.data.domestic.MiguMusicClient.getPlaylistTracks(pid, limit = 200)
+                    }.orEmpty()
+                    val firstCover = songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+                    if (firstCover != null) rememberPlaylistCover(browseId, firstCover)
+                    YtMusicRepository.SongPage(
+                        songs = songs,
+                        continuation = null,
+                        header = InnertubeParser.BrowseHeader(
+                            title = "咪咕音乐歌单",
+                            subtitle = "共 ${songs.size} 首",
+                            thumbnailUrl = firstCover,
+                        ),
+                    )
+                }
+                browseId.startsWith("$PREFIX_HUAWEI_PLAYLIST:") -> {
+                    val pid = browseId.removePrefix("$PREFIX_HUAWEI_PLAYLIST:")
+                    val songs = withTimeoutOrNull(30_000L) {
+                        com.music.nightingale.data.domestic.HuaweiMusicClient.getPlaylistTracks(pid, limit = 200)
+                    }.orEmpty()
+                    val firstCover = songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+                    if (firstCover != null) rememberPlaylistCover(browseId, firstCover)
+                    YtMusicRepository.SongPage(
+                        songs = songs,
+                        continuation = null,
+                        header = InnertubeParser.BrowseHeader(
+                            title = "华为音乐歌单",
+                            subtitle = "共 ${songs.size} 首",
+                            thumbnailUrl = firstCover,
+                        ),
+                    )
+                }
+                browseId.startsWith("$PREFIX_XIAOMI_PLAYLIST:") -> {
+                    val pid = browseId.removePrefix("$PREFIX_XIAOMI_PLAYLIST:")
+                    val songs = withTimeoutOrNull(30_000L) {
+                        com.music.nightingale.data.domestic.XiaomiMusicClient.getPlaylistTracks(pid, limit = 200)
+                    }.orEmpty()
+                    val firstCover = songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+                    if (firstCover != null) rememberPlaylistCover(browseId, firstCover)
+                    YtMusicRepository.SongPage(
+                        songs = songs,
+                        continuation = null,
+                        header = InnertubeParser.BrowseHeader(
+                            title = "小米音乐歌单",
+                            subtitle = "共 ${songs.size} 首",
+                            thumbnailUrl = firstCover,
+                        ),
+                    )
+                }
+                browseId.startsWith("$PREFIX_APPLE_PLAYLIST:") -> {
+                    val pid = browseId.removePrefix("$PREFIX_APPLE_PLAYLIST:")
+                    val songs = withTimeoutOrNull(30_000L) {
+                        com.music.nightingale.data.domestic.AppleMusicClient.getPlaylistTracks(pid, limit = 100)
+                    }.orEmpty()
+                    val firstCover = songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl
+                    if (firstCover != null) rememberPlaylistCover(browseId, firstCover)
+                    YtMusicRepository.SongPage(
+                        songs = songs,
+                        continuation = null,
+                        header = InnertubeParser.BrowseHeader(
+                            title = "Apple Music 歌单",
+                            subtitle = "共 ${songs.size} 首",
+                            thumbnailUrl = firstCover,
+                        ),
+                    )
+                }
                 browseId == YtMusicRepository.LIKED_MUSIC -> {
                     val combined = loadAllLikedSongs()
                     YtMusicRepository.SongPage(
@@ -858,6 +967,51 @@ class DomesticMusicBackend(
             emptyList()
         }
 
+        val extraBundles = coroutineScope {
+            val qqDef = async {
+                if (!com.music.nightingale.data.domestic.QqMusicStore.isLoggedIn) return@async emptyList()
+                withTimeoutOrNull(10_000L) {
+                    com.music.nightingale.data.domestic.QqMusicClient.getUserPlaylists()
+                }.orEmpty()
+            }
+            val kwDef = async {
+                if (!com.music.nightingale.data.domestic.KuwoMusicStore.isLoggedIn) return@async emptyList()
+                withTimeoutOrNull(10_000L) {
+                    com.music.nightingale.data.domestic.KuwoMusicClient.getUserPlaylists()
+                }.orEmpty()
+            }
+            val mgDef = async {
+                if (!com.music.nightingale.data.domestic.MiguMusicStore.isLoggedIn) return@async emptyList()
+                withTimeoutOrNull(10_000L) {
+                    com.music.nightingale.data.domestic.MiguMusicClient.getUserPlaylists()
+                }.orEmpty()
+            }
+            val hwDef = async {
+                if (!com.music.nightingale.data.domestic.HuaweiMusicStore.isLoggedIn) return@async emptyList()
+                withTimeoutOrNull(10_000L) {
+                    com.music.nightingale.data.domestic.HuaweiMusicClient.getUserPlaylists()
+                }.orEmpty()
+            }
+            val xmDef = async {
+                if (!com.music.nightingale.data.domestic.XiaomiMusicStore.isLoggedIn) return@async emptyList()
+                withTimeoutOrNull(10_000L) {
+                    com.music.nightingale.data.domestic.XiaomiMusicClient.getUserPlaylists()
+                }.orEmpty()
+            }
+            val apDef = async {
+                if (!com.music.nightingale.data.domestic.AppleMusicStore.isLoggedIn) return@async emptyList()
+                withTimeoutOrNull(10_000L) {
+                    com.music.nightingale.data.domestic.AppleMusicClient.getUserPlaylists()
+                }.orEmpty()
+            }
+            Pair(
+                Triple(qqDef.await(), kwDef.await(), mgDef.await()),
+                Triple(hwDef.await(), xmDef.await(), apDef.await()),
+            )
+        }
+        val (qqPlaylists, kuwoPlaylists, miguPlaylists) = extraBundles.first
+        val (huaweiPlaylists, xiaomiPlaylists, applePlaylists) = extraBundles.second
+
         val playlistBundles = coroutineScope {
             val nDef = async {
                 if (!NeteaseCookieStore.isLoggedIn) return@async emptyList()
@@ -1008,6 +1162,84 @@ class DomesticMusicBackend(
                     ),
                 )
             }
+            qqPlaylists.forEach { pl ->
+                val bid = "$PREFIX_QQ_PLAYLIST:${pl.id}"
+                val cover = pl.coverUrl?.takeIf { it.isNotBlank() } ?: cachedPlaylistCover(bid)
+                add(
+                    ShelfItem(
+                        title = pl.name,
+                        subtitle = "QQ 音乐 · ${pl.trackCount} 首",
+                        thumbnailUrl = cover,
+                        videoId = null,
+                        browseId = bid,
+                    ),
+                )
+            }
+            kuwoPlaylists.forEach { pl ->
+                val bid = "$PREFIX_KUWO_PLAYLIST:${pl.id}"
+                val cover = pl.coverUrl?.takeIf { it.isNotBlank() } ?: cachedPlaylistCover(bid)
+                add(
+                    ShelfItem(
+                        title = pl.name,
+                        subtitle = "酷我音乐 · ${pl.trackCount} 首",
+                        thumbnailUrl = cover,
+                        videoId = null,
+                        browseId = bid,
+                    ),
+                )
+            }
+            miguPlaylists.forEach { pl ->
+                val bid = "$PREFIX_MIGU_PLAYLIST:${pl.id}"
+                val cover = pl.coverUrl?.takeIf { it.isNotBlank() } ?: cachedPlaylistCover(bid)
+                add(
+                    ShelfItem(
+                        title = pl.name,
+                        subtitle = "咪咕音乐 · ${pl.trackCount} 首",
+                        thumbnailUrl = cover,
+                        videoId = null,
+                        browseId = bid,
+                    ),
+                )
+            }
+            huaweiPlaylists.forEach { pl ->
+                val bid = "$PREFIX_HUAWEI_PLAYLIST:${pl.id}"
+                val cover = pl.coverUrl?.takeIf { it.isNotBlank() } ?: cachedPlaylistCover(bid)
+                add(
+                    ShelfItem(
+                        title = pl.name,
+                        subtitle = "华为音乐 · ${pl.trackCount} 首",
+                        thumbnailUrl = cover,
+                        videoId = null,
+                        browseId = bid,
+                    ),
+                )
+            }
+            xiaomiPlaylists.forEach { pl ->
+                val bid = "$PREFIX_XIAOMI_PLAYLIST:${pl.id}"
+                val cover = pl.coverUrl?.takeIf { it.isNotBlank() } ?: cachedPlaylistCover(bid)
+                add(
+                    ShelfItem(
+                        title = pl.name,
+                        subtitle = "小米音乐 · ${pl.trackCount} 首",
+                        thumbnailUrl = cover,
+                        videoId = null,
+                        browseId = bid,
+                    ),
+                )
+            }
+            applePlaylists.forEach { pl ->
+                val bid = "$PREFIX_APPLE_PLAYLIST:${pl.id}"
+                val cover = pl.coverUrl?.takeIf { it.isNotBlank() } ?: cachedPlaylistCover(bid)
+                add(
+                    ShelfItem(
+                        title = pl.name,
+                        subtitle = if (pl.trackCount > 0) "Apple Music · ${pl.trackCount} 首" else "Apple Music 歌单",
+                        thumbnailUrl = cover,
+                        videoId = null,
+                        browseId = bid,
+                    ),
+                )
+            }
         }
 
         val shelves = buildList {
@@ -1140,6 +1372,12 @@ class DomesticMusicBackend(
         const val PREFIX_KUGOU_PLAYLIST = "kugou_pl"
         const val PREFIX_SODA_PLAYLIST = "soda_pl"
         const val PREFIX_BILI_FAV = "bili_fav"
+        const val PREFIX_QQ_PLAYLIST = "qq_pl"
+        const val PREFIX_KUWO_PLAYLIST = "kuwo_pl"
+        const val PREFIX_MIGU_PLAYLIST = "migu_pl"
+        const val PREFIX_HUAWEI_PLAYLIST = "huawei_pl"
+        const val PREFIX_XIAOMI_PLAYLIST = "xiaomi_pl"
+        const val PREFIX_APPLE_PLAYLIST = "apple_pl"
         const val PREFIX_RADIO = "cn_radio"
         const val PREFIX_MOOD = "cn_mood"
         const val PREFIX_ARTIST = "cn_artist"
