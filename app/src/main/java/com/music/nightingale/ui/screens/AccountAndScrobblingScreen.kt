@@ -107,7 +107,7 @@ fun AccountAndScrobblingScreen(
 
         SettingsGroup(
             header = "音乐平台账号（内置一键登录）",
-            footer = "点击任意平台即可在应用内直接登录，自动捕获并保存登录态，同步个人收藏歌单与专属推荐流。注：华为音乐采用官方 OAuth2 + PKCE 授权；小米音乐暂无公开网页登录接口。",
+            footer = "点击任意平台即可在应用内直接登录，自动捕获并保存登录态，同步个人收藏歌单与专属推荐流。注：华为音乐采用官方 OAuth2 + PKCE 授权；小米音乐（国内版）与 QQ 音乐曲库/歌单互通，登录 QQ 音乐即可同步小米音乐歌单。",
             topSpacing = 0.dp,
         ) {
             SettingsRow(
@@ -119,11 +119,11 @@ fun AccountAndScrobblingScreen(
             RowDivider()
             SettingsRow(
                 icon = SfIcons.MusicNote,
-                title = "QQ 音乐",
+                title = "QQ 音乐 / 小米音乐",
                 subtitle = if (qqState.isLoggedIn) {
                     "已登录 ${qqState.nickname.ifBlank { qqState.uin.ifBlank { "QQ 账号" } }} · 已同步歌单"
                 } else {
-                    "点击打开内置登录（同步 QQ 音乐收藏歌单与推荐流）"
+                    "点击打开内置登录（同步 QQ 音乐及小米音乐 QQ 模式歌单）"
                 },
                 onClick = { activeLoginPlatform = com.music.nightingale.ui.components.DomesticLoginPlatform.QQ },
             )

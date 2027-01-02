@@ -13,18 +13,23 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
@@ -603,17 +608,20 @@ private fun ExploreSourceSheet(
         ) + fadeOut(),
         modifier = Modifier.fillMaxSize(),
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
+                .statusBarsPadding()
                 .navigationBarsPadding()
                 .padding(horizontal = 14.dp)
-                .padding(bottom = 86.dp),
+                .padding(top = 24.dp, bottom = 86.dp),
             contentAlignment = Alignment.BottomCenter,
         ) {
+            val sheetMaxHeight = (maxHeight * 0.64f).coerceIn(320.dp, 540.dp)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = sheetMaxHeight)
                     .clip(RoundedCornerShape(28.dp))
                     .background(Color(0xEE181B24))
                     .border(0.75.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(28.dp))
@@ -634,7 +642,7 @@ private fun ExploreSourceSheet(
                         .background(Color.White.copy(alpha = 0.28f)),
                 )
 
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(12.dp))
 
                 Text(
                     text = "选择探索推荐源",
@@ -645,15 +653,21 @@ private fun ExploreSourceSheet(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "切换后立即拉取新一批未听过的推荐歌曲",
+                    text = "上下滑动选择推荐源，切换后立即拉取新一批歌曲",
                     color = Color.White.copy(alpha = 0.56f),
                     fontSize = 12.sp,
                     modifier = Modifier.padding(horizontal = 4.dp),
                 )
 
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(12.dp))
 
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     ExploreFeedSource.entries.forEach { option ->
                         val selected = option == currentSource
                         Row(
