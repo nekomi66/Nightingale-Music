@@ -166,7 +166,7 @@ fun AccountAndScrobblingScreen(
                 icon = SfIcons.GraphicEq,
                 title = "咪咕音乐",
                 subtitle = if (miguState.isLoggedIn) {
-                    "已登录 ${miguState.nickname.ifBlank { miguState.userId.ifBlank { "咪咕账号" } }} · 已同步歌单"
+                    "已登录 ${miguState.nickname.ifBlank { miguState.uid.ifBlank { "咪咕账号" } }} · 已同步歌单"
                 } else {
                     "点击打开内置登录（同步咪咕音乐收藏歌单与推荐流）"
                 },

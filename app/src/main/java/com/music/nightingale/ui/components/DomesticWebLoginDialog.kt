@@ -497,7 +497,7 @@ fun DomesticWebLoginDialog(
                         }
                         com.music.nightingale.data.domestic.MiguMusicStore.saveCookie(merged)
                         val nick = com.music.nightingale.data.domestic.MiguMusicStore.state.value.let {
-                            it.nickname.ifBlank { it.userId.ifBlank { "已登录" } }
+                            it.nickname.ifBlank { it.uid.ifBlank { "已登录" } }
                         }
                         finish("咪咕音乐登录成功 · $nick")
                     }
