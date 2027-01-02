@@ -97,7 +97,7 @@ object AppleMusicLyrics {
                 val obj = entry as? JsonObject ?: continue
                 val lineTextParts = obj["text"] as? JsonArray
                 if (lineTextParts != null && lineTextParts.isNotEmpty()) {
-                    val words = buildList {
+                    val runs = buildList {
                         for (part in lineTextParts) {
                             val po = part as? JsonObject ?: continue
                             val wText = (po["text"] as? JsonPrimitive)?.contentOrNull ?: continue
@@ -105,16 +105,17 @@ object AppleMusicLyrics {
                             val wEnd = (po["endtime"] as? JsonPrimitive)?.longOrNull
                                 ?: (wStart + 250L)
                             val partFlag = (po["part"] as? JsonPrimitive)?.contentOrNull == "true"
-                            val rendered = if (partFlag || wText.endsWith(" ")) wText else "$wText "
-                            add(LyricWord(wStart, maxOf(wStart + 20L, wEnd), rendered))
+                            val raw = if (partFlag || wText.endsWith(" ")) wText else "$wText "
+                            add(TimedRun(wStart, maxOf(wStart + 20L, wEnd), raw))
                         }
                     }
+                    val words = wordsFromRuns(runs, spacingIsExplicit = true)
                     val startMs = (obj["timestamp"] as? JsonPrimitive)?.longOrNull
                         ?: words.firstOrNull()?.startMs
                         ?: continue
                     val endMs = (obj["endtime"] as? JsonPrimitive)?.longOrNull
                         ?: words.lastOrNull()?.endMs
-                    val full = words.joinToString("") { it.text }.trim()
+                    val full = runs.joinToString("") { it.raw }.trim()
                     if (full.isNotBlank()) {
                         add(LyricLine(timeMs = startMs, text = full, words = words, sungUntilMs = endMs))
                     }
