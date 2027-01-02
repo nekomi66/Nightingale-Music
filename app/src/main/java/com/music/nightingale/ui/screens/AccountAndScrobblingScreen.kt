@@ -94,6 +94,7 @@ fun AccountAndScrobblingScreen(
         val kuwoState by com.music.nightingale.data.domestic.KuwoMusicStore.state.collectAsStateWithLifecycle()
         val qqState by com.music.nightingale.data.domestic.QqMusicStore.state.collectAsStateWithLifecycle()
         val miguState by com.music.nightingale.data.domestic.MiguMusicStore.state.collectAsStateWithLifecycle()
+        val huaweiState by com.music.nightingale.data.domestic.HuaweiMusicStore.state.collectAsStateWithLifecycle()
         val appleState by com.music.nightingale.data.domestic.AppleMusicStore.state.collectAsStateWithLifecycle()
         val neteaseLoggedIn = !neteaseCookies["MUSIC_U"].isNullOrBlank()
         val biliLoggedIn = !biliCookies["SESSDATA"].isNullOrBlank()
@@ -106,7 +107,7 @@ fun AccountAndScrobblingScreen(
 
         SettingsGroup(
             header = "音乐平台账号（内置一键登录）",
-            footer = "点击任意平台即可在应用内直接登录，自动捕获并保存登录态，同步个人收藏歌单与专属推荐流。注：华为音乐、小米音乐官方未开放公开网页登录接口，暂不提供账号登录。",
+            footer = "点击任意平台即可在应用内直接登录，自动捕获并保存登录态，同步个人收藏歌单与专属推荐流。注：华为音乐采用官方 OAuth2 + PKCE 授权；小米音乐暂无公开网页登录接口。",
             topSpacing = 0.dp,
         ) {
             SettingsRow(
@@ -169,6 +170,17 @@ fun AccountAndScrobblingScreen(
                     "点击打开内置登录（同步咪咕音乐收藏歌单与推荐流）"
                 },
                 onClick = { activeLoginPlatform = com.music.nightingale.ui.components.DomesticLoginPlatform.MIGU },
+            )
+            RowDivider()
+            SettingsRow(
+                icon = SfIcons.AutoAwesome,
+                title = "华为音乐",
+                subtitle = if (huaweiState.isLoggedIn) {
+                    "已登录 ${huaweiState.nickname.ifBlank { "华为账号" }} · 已同步我喜欢与歌单"
+                } else {
+                    "点击打开华为官方 OAuth 登录（同步我喜欢、自建/收藏歌单与推荐流）"
+                },
+                onClick = { activeLoginPlatform = com.music.nightingale.ui.components.DomesticLoginPlatform.HUAWEI },
             )
             RowDivider()
             SettingsRow(

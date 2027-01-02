@@ -203,7 +203,7 @@ object QqMusicClient {
         val creds = QqMusicStore.state.value
         if (!creds.isLoggedIn) return@withContext emptyList()
         val out = LinkedHashMap<String, QqUserPlaylist>()
-        val gtk = computeGtk(creds.cookie, creds.qmKeyst)
+        val gtk = computeGtk(creds.cookie, creds.keyst)
 
         // 1) Created playlists + favorites via profile homepage
         runCatching {

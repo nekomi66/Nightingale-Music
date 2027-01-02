@@ -237,6 +237,19 @@ enum class DomesticLoginPlatform(
         supportsQr = false,
         supportsWebLogin = true,
     ),
+    HUAWEI(
+        displayName = "华为音乐",
+        loginUrl = "https://oauth-login.platform.hicloud.com/oauth2/v3/authorize",
+        cookieDomains = listOf(
+            "https://oauth-login.platform.hicloud.com",
+            "https://oauth-login.cloud.huawei.com",
+            "https://id1.cloud.huawei.com",
+        ),
+        hint = "使用华为官方账号 OAuth 授权登录（支持扫码或密码），自动同步我喜欢与个人歌单",
+        useDesktopUa = false,
+        supportsQr = false,
+        supportsWebLogin = true,
+    ),
 }
 
 private const val MOBILE_UA =
@@ -330,6 +343,7 @@ fun DomesticWebLoginDialog(
             DomesticLoginPlatform.QQ -> listOf("qm_keyst", "qqmusic_key", "uin", "wxuin")
             DomesticLoginPlatform.MIGU -> listOf("pacmtoken", "migu_music_uid", "migu_music_passid", "migu_music_status", "SESSION")
             DomesticLoginPlatform.APPLE -> listOf("media-user-token", "MEDIA_USER_TOKEN", "myacinfo", "itua")
+            DomesticLoginPlatform.HUAWEI -> emptyList()
         }
         return domesticCookieMarker(header, names)
     }
@@ -353,6 +367,17 @@ fun DomesticWebLoginDialog(
 
     fun tryCapture(force: Boolean = false, extraCookieRaw: String = "") {
         if (captured || checking) return
+        if (platform == DomesticLoginPlatform.HUAWEI) {
+            if (force) {
+                if (com.music.nightingale.data.domestic.HuaweiMusicStore.isLoggedIn) {
+                    val nick = com.music.nightingale.data.domestic.HuaweiMusicStore.state.value.nickname.ifBlank { "已登录" }
+                    finish("华为音乐登录成功 · $nick")
+                } else {
+                    status = "请在页面中完成华为账号授权登录，授权后会自动完成"
+                }
+            }
+            return
+        }
         val merged = collectMergedCookies(extraCookieRaw)
         if (merged.isBlank()) {
             if (force) status = "还没拿到 Cookie，先在页面里完成登录"
@@ -380,6 +405,7 @@ fun DomesticWebLoginDialog(
             DomesticLoginPlatform.MIGU ->
                 miguTok.isNotBlank() || miguSt.equals("true", ignoreCase = true)
             DomesticLoginPlatform.APPLE -> apTok.isNotBlank()
+            DomesticLoginPlatform.HUAWEI -> false
         }
         if (!matched && !force) return
         if (!force) {
@@ -480,6 +506,7 @@ fun DomesticWebLoginDialog(
                         val nick = com.music.nightingale.data.domestic.AppleMusicStore.state.value.nickname.ifBlank { "已登录" }
                         finish("Apple Music 登录成功 · $nick")
                     }
+                    DomesticLoginPlatform.HUAWEI -> Unit
                 }
             } finally {
                 checking = false
@@ -686,13 +713,14 @@ fun DomesticWebLoginDialog(
             status = "请先粘贴 Cookie 内容"
             return
         }
-        if ('=' !in raw && ':' !in raw && platform != DomesticLoginPlatform.NETEASE && platform != DomesticLoginPlatform.APPLE) {
+        if ('=' !in raw && ':' !in raw && platform != DomesticLoginPlatform.NETEASE && platform != DomesticLoginPlatform.APPLE && platform != DomesticLoginPlatform.HUAWEI) {
             status = "要贴 name=value 的整段 Cookie"
             return
         }
         val merged = when {
             '=' in raw || ':' in raw -> raw
             platform == DomesticLoginPlatform.APPLE -> "media-user-token=$raw"
+            platform == DomesticLoginPlatform.HUAWEI -> raw
             else -> "MUSIC_U=$raw"
         }
         checking = true
@@ -773,6 +801,25 @@ fun DomesticWebLoginDialog(
                         com.music.nightingale.data.domestic.AppleMusicStore.saveCookie(merged)
                         showPaste = false
                         finish("Apple Music 登录成功")
+                    }
+                    DomesticLoginPlatform.HUAWEI -> {
+                        if (merged.startsWith("hms://redirect_uri", ignoreCase = true)) {
+                            val res = com.music.nightingale.data.domestic.HuaweiMusicClient.completeOAuth(merged)
+                            if (res.isFailure) {
+                                status = res.exceptionOrNull()?.message ?: "华为音乐授权回调交换失败"
+                                return@launch
+                            }
+                            showPaste = false
+                            finish("华为音乐登录成功 · ${res.getOrDefault("已登录")}")
+                        } else {
+                            com.music.nightingale.data.domestic.HuaweiMusicStore.saveManualToken(merged)
+                            if (!com.music.nightingale.data.domestic.HuaweiMusicStore.isLoggedIn) {
+                                status = "未检测到有效华为音乐 token 或 hms://redirect_uri 回调链接"
+                                return@launch
+                            }
+                            showPaste = false
+                            finish("华为音乐登录成功")
+                        }
                     }
                 }
             } finally {
@@ -1077,6 +1124,25 @@ fun DomesticWebLoginDialog(
                                                 request: WebResourceRequest?,
                                             ): Boolean {
                                                 val url = request?.url?.toString().orEmpty()
+                                                if (platform == DomesticLoginPlatform.HUAWEI && url.startsWith("hms://redirect_uri", ignoreCase = true)) {
+                                                    if (!captured && !checking) {
+                                                        checking = true
+                                                        status = "正在交换华为音乐登录凭证…"
+                                                        scope.launch {
+                                                            try {
+                                                                val res = com.music.nightingale.data.domestic.HuaweiMusicClient.completeOAuth(url)
+                                                                if (res.isSuccess) {
+                                                                    finish("华为音乐登录成功 · ${res.getOrDefault("已登录")}")
+                                                                } else {
+                                                                    status = res.exceptionOrNull()?.message ?: "华为音乐授权失败，请重试"
+                                                                }
+                                                            } finally {
+                                                                checking = false
+                                                            }
+                                                        }
+                                                    }
+                                                    return true
+                                                }
                                                 if (url.startsWith("http://") || url.startsWith("https://")) {
                                                     currentUrl = url
                                                     return false
@@ -1122,7 +1188,13 @@ fun DomesticWebLoginDialog(
                                                 tryCapture(force = false)
                                             }
                                         }
-                                        loadUrl(platform.loginUrl)
+                                        val initialUrl = if (platform == DomesticLoginPlatform.HUAWEI) {
+                                            com.music.nightingale.data.domestic.HuaweiMusicClient.beginOAuth()
+                                        } else {
+                                            platform.loginUrl
+                                        }
+                                        currentUrl = initialUrl
+                                        loadUrl(initialUrl)
                                     }
                                 },
                             )
@@ -1160,6 +1232,7 @@ fun DomesticWebLoginDialog(
                                     DomesticLoginPlatform.QQ -> "粘贴包含 qm_keyst / uin 的完整 QQ 音乐 Cookie。"
                                     DomesticLoginPlatform.MIGU -> "粘贴包含 pacmtoken / migu_music_uid 的完整咪咕音乐 Cookie。"
                                     DomesticLoginPlatform.APPLE -> "直接粘贴 media-user-token 或包含 media-user-token=… 的完整 Cookie。"
+                                    DomesticLoginPlatform.HUAWEI -> "粘贴 hms://redirect_uri?code=… 回调链接，或直接粘贴华为音乐会话 token。"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
