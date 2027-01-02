@@ -182,14 +182,32 @@ object QqMusicClient {
         out
     }
 
+    private fun computeGtk(cookie: String, fallbackKey: String): Int {
+        val pairs = cookie.split(';').mapNotNull { seg ->
+            val eq = seg.indexOf('=')
+            if (eq <= 0) null else seg.substring(0, eq).trim() to seg.substring(eq + 1).trim()
+        }.toMap()
+        val key = pairs["qm_keyst"]
+            ?: pairs["qqmusic_key"]
+            ?: pairs["p_skey"]
+            ?: pairs["skey"]
+            ?: fallbackKey
+        var hash = 5381
+        for (ch in key) {
+            hash += (hash shl 5) + ch.code
+        }
+        return hash and 0x7fffffff
+    }
+
     suspend fun getUserPlaylists(): List<QqUserPlaylist> = withContext(Dispatchers.IO) {
         val creds = QqMusicStore.state.value
         if (!creds.isLoggedIn) return@withContext emptyList()
         val out = LinkedHashMap<String, QqUserPlaylist>()
+        val gtk = computeGtk(creds.cookie, creds.qmKeyst)
 
         // 1) Created playlists + favorites via profile homepage
         runCatching {
-            val url = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?format=json&inCharset=utf8&outCharset=utf-8&cid=205360838&userid=${creds.uin}&reqfrom=1&reqtype=0"
+            val url = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?format=json&inCharset=utf8&outCharset=utf-8&cid=205360838&userid=${creds.uin}&reqfrom=1&reqtype=0&g_tk=$gtk"
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", WEB_UA)
@@ -230,7 +248,7 @@ object QqMusicClient {
 
         // 2) Collected playlists
         runCatching {
-            val url = "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?format=json&inCharset=utf8&outCharset=utf-8&cid=205360956&userid=${creds.uin}&reqtype=3&sin=0&ein=50"
+            val url = "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?format=json&inCharset=utf8&outCharset=utf-8&cid=205360956&userid=${creds.uin}&reqtype=3&sin=0&ein=50&g_tk=$gtk"
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", WEB_UA)

@@ -211,46 +211,22 @@ enum class DomesticLoginPlatform(
     ),
     MIGU(
         displayName = "咪咕音乐",
-        loginUrl = "https://music.migu.cn/v3/my/login",
+        loginUrl = "https://music.migu.cn/v5/",
         cookieDomains = listOf(
             "https://music.migu.cn",
+            "https://passport.migu.cn",
             "https://m.music.migu.cn",
+            "https://app.c.nf.migu.cn",
             "https://migu.cn",
         ),
-        hint = "登录咪咕音乐账号后自动保存登录态，同步收藏歌单与推荐流",
-        useDesktopUa = false,
-        supportsQr = false,
-        supportsWebLogin = true,
-    ),
-    HUAWEI(
-        displayName = "华为音乐",
-        loginUrl = "https://music.cloud.huawei.com/",
-        cookieDomains = listOf(
-            "https://music.cloud.huawei.com",
-            "https://id1.cloud.huawei.com",
-            "https://huawei.com",
-        ),
-        hint = "登录华为账号后自动捕获会话，或切换「粘贴 Cookie」导入华为音乐凭证",
-        useDesktopUa = false,
-        supportsQr = false,
-        supportsWebLogin = true,
-    ),
-    XIAOMI(
-        displayName = "小米音乐",
-        loginUrl = "https://account.xiaomi.com/",
-        cookieDomains = listOf(
-            "https://music.xiaomi.com",
-            "https://account.xiaomi.com",
-            "https://xiaomi.com",
-        ),
-        hint = "登录小米账号后自动捕获会话，或切换「粘贴 Cookie」导入小米音乐凭证",
-        useDesktopUa = false,
+        hint = "打开网页后点击右上角登录，自动捕获 pacmtoken 并同步收藏歌单",
+        useDesktopUa = true,
         supportsQr = false,
         supportsWebLogin = true,
     ),
     APPLE(
         displayName = "Apple Music",
-        loginUrl = "https://music.apple.com/cn/browse",
+        loginUrl = "https://music.apple.com/cn/new",
         cookieDomains = listOf(
             "https://music.apple.com",
             "https://amp-api.music.apple.com",
@@ -352,9 +328,7 @@ fun DomesticWebLoginDialog(
             DomesticLoginPlatform.KUGOU -> listOf("token", "t", "userid", "KugooID")
             DomesticLoginPlatform.KUWO -> listOf("userid", "websid", "kw_token", "uid")
             DomesticLoginPlatform.QQ -> listOf("qm_keyst", "qqmusic_key", "uin", "wxuin")
-            DomesticLoginPlatform.MIGU -> listOf("migu_music_status", "migu_music_uid", "migu_music_passid", "SESSION")
-            DomesticLoginPlatform.HUAWEI -> listOf("sessionId", "access_token", "userId", "HMS_SESSION")
-            DomesticLoginPlatform.XIAOMI -> listOf("serviceToken", "cUserId", "userId", "passToken")
+            DomesticLoginPlatform.MIGU -> listOf("pacmtoken", "migu_music_uid", "migu_music_passid", "migu_music_status", "SESSION")
             DomesticLoginPlatform.APPLE -> listOf("media-user-token", "MEDIA_USER_TOKEN", "myacinfo", "itua")
         }
         return domesticCookieMarker(header, names)
@@ -390,10 +364,8 @@ fun DomesticWebLoginDialog(
         val kwSid = cookieValue(merged, "websid").ifBlank { cookieValue(merged, "sid") }
         val qqKey = cookieValue(merged, "qm_keyst").ifBlank { cookieValue(merged, "qqmusic_key") }
         val qqUin = cookieValue(merged, "uin").ifBlank { cookieValue(merged, "wxuin") }
-        val miguUid = cookieValue(merged, "migu_music_uid").ifBlank { cookieValue(merged, "migu_music_passid") }
+        val miguTok = cookieValue(merged, "pacmtoken").ifBlank { cookieValue(merged, "migu_music_uid") }.ifBlank { cookieValue(merged, "migu_music_passid") }
         val miguSt = cookieValue(merged, "migu_music_status")
-        val hwTok = cookieValue(merged, "sessionId").ifBlank { cookieValue(merged, "access_token") }.ifBlank { cookieValue(merged, "userId") }
-        val xmTok = cookieValue(merged, "serviceToken").ifBlank { cookieValue(merged, "cUserId") }.ifBlank { cookieValue(merged, "userId") }
         val apTok = cookieValue(merged, "media-user-token").ifBlank { cookieValue(merged, "myacinfo") }.ifBlank { cookieValue(merged, "itua") }
         val matched = when (platform) {
             DomesticLoginPlatform.NETEASE -> cookieValue(merged, "MUSIC_U").isNotBlank()
@@ -406,9 +378,7 @@ fun DomesticWebLoginDialog(
             DomesticLoginPlatform.QQ ->
                 qqKey.isNotBlank() || (qqUin.isNotBlank() && qqUin != "0")
             DomesticLoginPlatform.MIGU ->
-                miguUid.isNotBlank() || miguSt.equals("true", ignoreCase = true)
-            DomesticLoginPlatform.HUAWEI -> hwTok.isNotBlank()
-            DomesticLoginPlatform.XIAOMI -> xmTok.isNotBlank()
+                miguTok.isNotBlank() || miguSt.equals("true", ignoreCase = true)
             DomesticLoginPlatform.APPLE -> apTok.isNotBlank()
         }
         if (!matched && !force) return
@@ -492,7 +462,7 @@ fun DomesticWebLoginDialog(
                     }
                     DomesticLoginPlatform.MIGU -> {
                         if (!matched) {
-                            if (force) status = "未检测到咪咕音乐登录态，请先完成登录或粘贴 Cookie"
+                            if (force) status = "未检测到咪咕音乐登录态（pacmtoken），请先完成登录或粘贴 Cookie"
                             return@launch
                         }
                         com.music.nightingale.data.domestic.MiguMusicStore.saveCookie(merged)
@@ -500,28 +470,6 @@ fun DomesticWebLoginDialog(
                             it.nickname.ifBlank { it.uid.ifBlank { "已登录" } }
                         }
                         finish("咪咕音乐登录成功 · $nick")
-                    }
-                    DomesticLoginPlatform.HUAWEI -> {
-                        if (!matched) {
-                            if (force) status = "未检测到华为音乐登录态，请先登录华为账号或粘贴 Cookie"
-                            return@launch
-                        }
-                        com.music.nightingale.data.domestic.HuaweiMusicStore.saveCookie(merged)
-                        val nick = com.music.nightingale.data.domestic.HuaweiMusicStore.state.value.let {
-                            it.nickname.ifBlank { it.userId.ifBlank { "已登录" } }
-                        }
-                        finish("华为音乐登录成功 · $nick")
-                    }
-                    DomesticLoginPlatform.XIAOMI -> {
-                        if (!matched) {
-                            if (force) status = "未检测到小米音乐登录态，请先登录小米账号或粘贴 Cookie"
-                            return@launch
-                        }
-                        com.music.nightingale.data.domestic.XiaomiMusicStore.saveCookie(merged)
-                        val nick = com.music.nightingale.data.domestic.XiaomiMusicStore.state.value.let {
-                            it.nickname.ifBlank { it.userId.ifBlank { "已登录" } }
-                        }
-                        finish("小米音乐登录成功 · $nick")
                     }
                     DomesticLoginPlatform.APPLE -> {
                         if (!matched) {
@@ -820,16 +768,6 @@ fun DomesticWebLoginDialog(
                         com.music.nightingale.data.domestic.MiguMusicStore.saveCookie(merged)
                         showPaste = false
                         finish("咪咕音乐登录成功")
-                    }
-                    DomesticLoginPlatform.HUAWEI -> {
-                        com.music.nightingale.data.domestic.HuaweiMusicStore.saveCookie(merged)
-                        showPaste = false
-                        finish("华为音乐登录成功")
-                    }
-                    DomesticLoginPlatform.XIAOMI -> {
-                        com.music.nightingale.data.domestic.XiaomiMusicStore.saveCookie(merged)
-                        showPaste = false
-                        finish("小米音乐登录成功")
                     }
                     DomesticLoginPlatform.APPLE -> {
                         com.music.nightingale.data.domestic.AppleMusicStore.saveCookie(merged)
@@ -1220,9 +1158,7 @@ fun DomesticWebLoginDialog(
                                     DomesticLoginPlatform.BILI -> "粘贴包含 SESSDATA 的完整 Bilibili Cookie。"
                                     DomesticLoginPlatform.KUWO -> "粘贴包含 userid / websid 的完整酷我音乐 Cookie。"
                                     DomesticLoginPlatform.QQ -> "粘贴包含 qm_keyst / uin 的完整 QQ 音乐 Cookie。"
-                                    DomesticLoginPlatform.MIGU -> "粘贴包含 migu_music_uid / SESSION 的完整咪咕音乐 Cookie。"
-                                    DomesticLoginPlatform.HUAWEI -> "粘贴华为音乐网页版 Cookie 或 sessionId / access_token。"
-                                    DomesticLoginPlatform.XIAOMI -> "粘贴小米账号网页版 Cookie（含 userId / serviceToken）。"
+                                    DomesticLoginPlatform.MIGU -> "粘贴包含 pacmtoken / migu_music_uid 的完整咪咕音乐 Cookie。"
                                     DomesticLoginPlatform.APPLE -> "直接粘贴 media-user-token 或包含 media-user-token=… 的完整 Cookie。"
                                 },
                                 style = MaterialTheme.typography.labelSmall,

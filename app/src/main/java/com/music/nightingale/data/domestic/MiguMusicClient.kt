@@ -33,7 +33,9 @@ object MiguMusicStore {
         val nickname: String = "",
     ) {
         val isLoggedIn: Boolean
-            get() = uid.isNotBlank() || sid.isNotBlank() || cookie.contains("migu_music_sid=", true)
+            get() = uid.isNotBlank() || sid.isNotBlank() ||
+                cookie.contains("pacmtoken=", true) ||
+                cookie.contains("migu_music_sid=", true)
     }
 
     private val _state = MutableStateFlow(Credentials())
@@ -58,8 +60,8 @@ object MiguMusicStore {
             val eq = seg.indexOf('=')
             if (eq <= 0) null else seg.substring(0, eq).trim() to seg.substring(eq + 1).trim()
         }.toMap()
-        val uid = pairs["migu_music_uid"] ?: pairs["uid"] ?: ""
-        val sid = pairs["migu_music_sid"] ?: pairs["SESSION"] ?: pairs["migu_music_status"] ?: ""
+        val uid = pairs["migu_music_uid"] ?: pairs["uid"] ?: pairs["migu_music_passid"] ?: ""
+        val sid = pairs["pacmtoken"] ?: pairs["migu_music_sid"] ?: pairs["SESSION"] ?: pairs["migu_music_status"] ?: ""
         val nick = nickname.ifBlank { pairs["migu_music_nickname"] ?: uid }
         val next = Credentials(cookie = cleaned, uid = uid, sid = sid, nickname = nick)
         _state.value = next
@@ -97,17 +99,17 @@ object MiguMusicClient {
     }
 
     suspend fun getRecommendationFeed(page: Int = 1, limit: Int = 25): List<Song> = withContext(Dispatchers.IO) {
-        // Migu Hot (27553319), New (27553408), Soaring (27186466), Original (27553531)
-        val columnIds = arrayOf("27553319", "27553408", "27186466", "27553531")
+        // Migu live-verified rankIds: Hot (83048887), New (83048888), Soaring (83048889), Original (83048890)
+        val rankIds = arrayOf("83048887", "83048888", "83048889", "83048890")
         val safePage = page.coerceAtLeast(1)
-        val nid = columnIds[(safePage - 1) % columnIds.size]
-        val pageNo = (((safePage - 1) / columnIds.size) % 3) + 1
-        val url = "https://m.music.migu.cn/migu/remoting/cms_list_tag?nid=$nid&pageSize=${limit.coerceIn(10, 30)}&pageNo=$pageNo"
+        val rankId = rankIds[(safePage - 1) % rankIds.size]
+        val pageNo = (((safePage - 1) / rankIds.size) % 3) + 1
+        val url = "https://app.c.nf.migu.cn/bmw/rank/rank-info/v1.0?pageNo=$pageNo&rankId=$rankId"
         val body = runCatching {
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", WEB_UA)
-                .header("Referer", "https://m.music.migu.cn/")
+                .header("Referer", "https://music.migu.cn/")
                 .apply {
                     val cookie = MiguMusicStore.state.value.cookie
                     if (cookie.isNotBlank()) header("Cookie", cookie)
@@ -120,27 +122,17 @@ object MiguMusicClient {
         }.getOrNull() ?: return@withContext emptyList()
 
         val root = runCatching { JSONObject(body) }.getOrNull() ?: return@withContext emptyList()
-        val arr = root.optJSONObject("result")?.optJSONArray("results") ?: return@withContext emptyList()
-        val out = ArrayList<Song>(arr.length())
+        val arr = root.optJSONObject("data")?.optJSONArray("contents") ?: return@withContext emptyList()
+        val out = ArrayList<Song>(arr.length().coerceAtMost(limit))
         for (i in 0 until arr.length()) {
-            val songData = arr.optJSONObject(i)?.optJSONObject("songData") ?: continue
-            val cid = songData.optString("copyrightId").ifBlank { songData.optString("songId") }
-            val title = songData.optString("songName").trim()
+            if (out.size >= limit) break
+            val item = arr.optJSONObject(i) ?: continue
+            val cid = item.optString("copyrightId").ifBlank { item.optString("songId") }.ifBlank { item.optString("resId") }
+            val title = item.optString("txt").trim()
             if (cid.isBlank() || title.isBlank()) continue
-            val singers = songData.optJSONArray("singerName")
-            val artist = buildString {
-                if (singers != null) {
-                    for (s in 0 until singers.length()) {
-                        val n = singers.optString(s).trim()
-                        if (n.isNotBlank()) {
-                            if (isNotEmpty()) append(" / ")
-                            append(n)
-                        }
-                    }
-                }
-            }.ifBlank { "咪咕音乐" }
-            val cover = normalizeUrl(songData.optString("picL").ifBlank { songData.optString("picM") })
-            val album = songData.optString("albumName").takeIf { it.isNotBlank() }
+            val artist = item.optString("txt2").trim().ifBlank { "咪咕音乐" }
+            val album = item.optString("txt3").trim().takeIf { it.isNotBlank() }
+            val cover = normalizeUrl(item.optString("img"))
             out += Song(
                 videoId = "migu:$cid",
                 title = title,
@@ -158,6 +150,7 @@ object MiguMusicClient {
         if (!creds.isLoggedIn) return@withContext emptyList()
         val out = LinkedHashMap<String, MiguUserPlaylist>()
         val endpoints = listOf(
+            "https://app.c.nf.migu.cn/user/h5/user/collection/v1.0?pageNo=1&type=1&OPType=03&pageSize=30&resourceType=2021",
             "https://music.migu.cn/v3/api/my/playlist?pageNo=1&pageSize=50",
             "https://music.migu.cn/v3/api/my/collectPlaylist?pageNo=1&pageSize=50",
         )
@@ -166,7 +159,7 @@ object MiguMusicClient {
                 val req = Request.Builder()
                     .url(url)
                     .header("User-Agent", WEB_UA)
-                    .header("Referer", "https://music.migu.cn/v3/my")
+                    .header("Referer", "https://music.migu.cn/v5/")
                     .header("Cookie", creds.cookie)
                     .get()
                     .build()
@@ -174,8 +167,9 @@ object MiguMusicClient {
                     if (resp.isSuccessful) resp.body.string() else null
                 } ?: return@runCatching
                 val root = JSONObject(body)
-                val arr = root.optJSONArray("data")
-                    ?: root.optJSONObject("data")?.optJSONArray("list")
+                val arr = root.optJSONObject("data")?.optJSONArray("list")
+                    ?: root.optJSONObject("data")?.optJSONArray("contents")
+                    ?: root.optJSONArray("data")
                     ?: root.optJSONArray("playLists")
                     ?: return@runCatching
                 for (i in 0 until arr.length()) {

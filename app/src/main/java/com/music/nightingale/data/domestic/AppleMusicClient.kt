@@ -103,8 +103,41 @@ object AppleMusicClient {
 
     private val STOREFRONTS = listOf("cn", "hk", "tw", "jp", "us")
 
+    @Volatile
+    private var cachedWebDevToken: String = ""
+
+    private fun fetchWebDeveloperToken(): String {
+        val existing = AppleMusicStore.state.value.developerToken.ifBlank { cachedWebDevToken }
+        if (existing.isNotBlank()) return existing
+        return runCatching {
+            val html = Http.apiClient.newCall(
+                Request.Builder()
+                    .url("https://music.apple.com/cn/new")
+                    .header("User-Agent", WEB_UA)
+                    .get()
+                    .build(),
+            ).execute().use { resp -> if (resp.isSuccessful) resp.body.string() else null }
+                ?: return@runCatching ""
+            val jsPath = Regex("""assets/index[^"']+\.js""").find(html)?.value ?: return@runCatching ""
+            val jsUrl = if (jsPath.startsWith("http")) jsPath else "https://music.apple.com/${jsPath.trimStart('/')}"
+            val jsBody = Http.apiClient.newCall(
+                Request.Builder()
+                    .url(jsUrl)
+                    .header("User-Agent", WEB_UA)
+                    .get()
+                    .build(),
+            ).execute().use { resp -> if (resp.isSuccessful) resp.body.string() else null }
+                ?: return@runCatching ""
+            val jwt = Regex("""eyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}""")
+                .find(jsBody)?.value.orEmpty()
+            if (jwt.isNotBlank()) cachedWebDevToken = jwt
+            jwt
+        }.getOrDefault("")
+    }
+
     private fun buildAmpRequest(url: String): Request {
         val creds = AppleMusicStore.state.value
+        val devToken = creds.developerToken.ifBlank { fetchWebDeveloperToken() }
         return Request.Builder()
             .url(url)
             .header("User-Agent", WEB_UA)
@@ -114,7 +147,7 @@ object AppleMusicClient {
             .apply {
                 if (creds.cookie.isNotBlank()) header("Cookie", creds.cookie)
                 if (creds.mediaUserToken.isNotBlank()) header("Music-User-Token", creds.mediaUserToken)
-                if (creds.developerToken.isNotBlank()) header("Authorization", "Bearer ${creds.developerToken}")
+                if (devToken.isNotBlank()) header("Authorization", "Bearer $devToken")
             }
             .get()
             .build()
